@@ -10,6 +10,12 @@ export interface GpuCtx {
   device: GPUDevice;
   context: GPUCanvasContext;
   format: GPUTextureFormat;
+  /**
+   * Optional device-loss hook. Called once if the GPU device is lost after
+   * init (driver reset, GPU-process crash, sleep/resume). Callers must fall
+   * back to their Canvas2D/WebGL path; the helper no longer swallows the loss.
+   */
+  onLost?: (reason: string, info: GPUDeviceLostInfo) => void;
 }
 
 /** Fullscreen-triangle vertex stage shared by the smoke and entry shaders. */
@@ -30,6 +36,9 @@ export async function tryInitWebGPU(canvas: HTMLCanvasElement): Promise<GpuCtx |
     }
     const gpu = navigator.gpu as GPU;
     log('WebGPU', 'requesting adapter...');
+    // Toji's device-loss rule: never reuse an adapter across device requests
+    // and request the device immediately after a fresh adapter — a device can
+    // come back already lost after a GPU-process reset.
     const adapter = await gpu.requestAdapter({ powerPreference: 'low-power' });
     if (!adapter) {
       log('WebGPU', 'no adapter found');
@@ -46,9 +55,14 @@ export async function tryInitWebGPU(canvas: HTMLCanvasElement): Promise<GpuCtx |
     const format = gpu.getPreferredCanvasFormat();
     context.configure({ device, format, alphaMode: 'premultiplied' });
     log('WebGPU', 'context configured (format: %s)', format);
-    // Losing the device (driver reset, backgrounding) must not throw uncaught.
-    device.lost.then(() => {}).catch(() => {});
-    return { device, format, context };
+    const ctx: GpuCtx = { device, format, context };
+    // Surface the loss to the caller instead of swallowing it (M1). A loss is
+    // final for this device; consumers fall back to Canvas2D/WebGL1.
+    device.lost.then((info) => {
+      logError('WebGPU', 'device lost: %s (%s)', info.reason, info.message);
+      ctx.onLost?.(info.reason, info);
+    }).catch(() => { /* the lost promise should not reject */ });
+    return ctx;
   } catch (e) {
     logError('WebGPU', 'exception during init', e);
     return null;

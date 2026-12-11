@@ -53,6 +53,10 @@ fn fbm(p: vec2f, t: f32) -> f32 {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4f) -> @location(0) vec4f {
+  // M5: fully faded plume — skip both FBM evaluations.
+  if (u.intensity < 0.01) {
+    return vec4f(0.0);
+  }
   let res = u.resolution;
   // frag.xy and u.mouse are both y-down, so no flip is needed
   var uv = (frag.xy - 0.5 * res) / min(res.x, res.y);
@@ -60,6 +64,11 @@ fn fs_main(@builtin(position) frag: vec4f) -> @location(0) vec4f {
   let mo = vec2f(m.x, m.y);
 
   let d = length(uv - mo);
+  // M5: outside the plume the alpha is exactly zero — return before the
+  // domain-warped FBM pair (48 sin per pixel at this resolution).
+  if (d > 0.85) {
+    return vec4f(0.0);
+  }
   // domain-warped smoke plume around the pointer
   let n1 = fbm(uv * 3.0 + mo, u.time);
   let n2 = fbm(uv * 3.0 + vec2f(n1 * 1.5) - mo * 0.5, u.time * 1.3);
@@ -109,10 +118,20 @@ float fbm(vec2 p, float t) {
   return v * 0.5 + 0.5;
 }
 void main() {
+  // M5: fully faded plume — skip both FBM evaluations.
+  if (u_intensity < 0.01) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
   vec2 res = u_resolution;
   vec2 uv = (gl_FragCoord.xy - 0.5 * res) / min(res.x, res.y);
   vec2 m = (u_mouse - 0.5) * vec2(res.x / min(res.x, res.y), 1.0) * 2.0;
   float d = length(uv - m);
+  // M5: outside the plume the alpha is exactly zero.
+  if (d > 0.85) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
   float n1 = fbm(uv * 3.0 + m, u_time);
   float n2 = fbm(uv * 3.0 + vec2(n1 * 1.5) - m * 0.5, u_time * 1.3);
   float plume = smoothstep(0.85, 0.0, d) * (0.35 + 0.65 * n2);
@@ -131,6 +150,10 @@ void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
 
 // ------------------------------------------------------------- driver -----
 const RES_SCALE = 0.5; // half-res render, CSS upscales — biggest perf lever
+// M5: cap the half-res buffer on very large screens (4K fills 1920×1080).
+const MAX_BUF_W = 1600;
+const MAX_BUF_H = 1000;
+const RESIZE_DEBOUNCE_MS = 100; // L3
 
 interface PointerState {
   x: number; y: number;        // smoothed, 0..1
@@ -177,114 +200,119 @@ export function startSmoke(canvas: HTMLCanvasElement): () => void {
   let raf = 0;
   let running = false;   // rAF loop active
   let disposed = false;
+  let loaded = false;    // a render backend is installed
+  let listenersAttached = false;
+  let resizeTimer = 0;
   let stopRender: (() => void) | null = null;
+  let renderFrame: ((time: number) => void) | null = null;
+  let backend: 'webgpu' | 'webgl' | null = null;
 
   function resize(): void {
-    canvas.width = Math.max(1, Math.floor(window.innerWidth * RES_SCALE));
-    canvas.height = Math.max(1, Math.floor(window.innerHeight * RES_SCALE));
+    const rawW = Math.max(1, window.innerWidth);
+    const rawH = Math.max(1, window.innerHeight);
+    // M5: full-screen cost is bounded even on an 8K/ultrawide desktop.
+    const scale = Math.min(RES_SCALE, MAX_BUF_W / rawW, MAX_BUF_H / rawH);
+    canvas.width = Math.max(1, Math.floor(rawW * scale));
+    canvas.height = Math.max(1, Math.floor(rawH * scale));
   }
 
   function onMove(e: MouseEvent): void {
+    if (!loaded || disposed) return;
     p.tx = e.clientX / window.innerWidth;
     p.ty = e.clientY / window.innerHeight;
     p.lastMove = performance.now();
-    if (!running && !disposed) {
+    if (!running) {
       running = true;
       raf = requestAnimationFrame(loop);
     }
   }
 
-  let renderFrame: ((time: number) => void) | null = null;
-
   function loop(t: number): void {
-    if (disposed) return;
+    if (disposed || !loaded) return;
     stepPointer(p, t);
     // Fully faded → suspend loop until the next mousemove (zero idle cost).
     if (p.intensity <= 0 && t - p.lastMove > 2500) {
       running = false;
       return;
     }
-    renderFrame?.(t / 1000);
+    try {
+      renderFrame?.(t / 1000);
+    } catch (e) {
+      logError('Smoke', 'render failed', e);
+      // M1: the WebGPU device died mid-frame; try the WebGL1 path once.
+      if (backend === 'webgpu' && initWebGL()) {
+        // fallback installed — keep looping on the new backend
+      } else {
+        teardown();
+        return;
+      }
+    }
     raf = requestAnimationFrame(loop);
   }
 
-  // ---- WebGPU path with WebGL1 fallback ----
-  void (async () => {
-    log('Smoke', 'attempting WebGPU init...');
-    const gpuCtx = await tryInitWebGPU(canvas);
-    if (disposed) return;
-    if (gpuCtx) {
-      log('Smoke', 'WebGPU path active (format: %s)', gpuCtx.format);
-      const { device, context, format } = gpuCtx;
-      const module = device.createShaderModule({ code: SMOKE_WGSL + FULLSCREEN_VERT_WGSL });
-      const pipeline = device.createRenderPipeline({
-        layout: 'auto',
-        vertex: { module, entryPoint: 'vs_main' },
-        fragment: {
-          module,
-          entryPoint: 'fs_main',
-          targets: [
-            {
-              format,
-              blend: {
-                color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-                alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-              },
-            },
-          ],
-        },
-      });
-      const ubo = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      const bindGroup = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: ubo } }],
-      });
-      const uniforms = new Float32Array(8);
+  function ready(): void {
+    loaded = true;
+    resize();
+    if (listenersAttached) return;
+    listenersAttached = true;
+    window.addEventListener('resize', onResize, { passive: true });
+    document.addEventListener('mousemove', onMove, { passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
+  }
 
-      renderFrame = (time) => {
-        uniforms[0] = canvas.width;
-        uniforms[1] = canvas.height;
-        uniforms[2] = p.x;
-        uniforms[3] = p.y;
-        uniforms[4] = time;
-        uniforms[5] = p.intensity;
-        device.queue.writeBuffer(ubo, 0, uniforms);
-        const enc = device.createCommandEncoder();
-        const pass = enc.beginRenderPass({
-          colorAttachments: [
-            {
-              view: context.getCurrentTexture().createView(),
-              clearValue: { r: 0, g: 0, b: 0, a: 0 },
-              loadOp: 'clear',
-              storeOp: 'store',
-            },
-          ],
-        });
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, bindGroup);
-        pass.draw(3);
-        pass.end();
-        device.queue.submit([enc.finish()]);
-      };
-      stopRender = () => {
-        try { device.destroy(); } catch { /* already lost */ }
-      };
-      return;
+  function onResize(): void {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = 0;
+      if (!disposed) resize();
+    }, RESIZE_DEBOUNCE_MS);
+  }
+
+  function onVisibility(): void {
+    if (document.hidden) {
+      running = false;
+      cancelAnimationFrame(raf);
     }
+    // resumes automatically on next mousemove
+  }
 
-    // ---- WebGL1 fallback ----
-    // getContext('webgpu') may have claimed the canvas even though init
-    // failed afterwards; a cloned canvas accepts a webgl context again.
-    log('Smoke', 'WebGPU unavailable, falling back to WebGL1...');
+  /** Stop everything and detach the (possibly replaced) canvas. */
+  function teardown(): void {
+    cleanup();
+    stopRender?.();
+    stopRender = null;
+    renderFrame = null;
+    backend = null;
+    loaded = false;
+    canvas.remove();
+  }
+
+  function cleanup(): void {
+    disposed = true;
+    running = false;
+    cancelAnimationFrame(raf);
+    if (resizeTimer) {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = 0;
+    }
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('visibilitychange', onVisibility);
+  }
+
+  /** WebGL1 backend. Recreates the canvas because a 'webgpu' canvas refuses 'webgl'. */
+  function initWebGL(): boolean {
+    backend = null;
+    stopRender?.();
+    stopRender = null;
+    renderFrame = null;
     canvas = recreateCanvas(canvas);
     resize();
     const gl = canvas.getContext('webgl', { alpha: true, antialias: false, premultipliedAlpha: true });
     if (!gl) {
       logError('Smoke', 'WebGL context creation failed');
-      canvas.remove();
-      return;
+      return false;
     }
-    log('Smoke', 'WebGL1 path active');
     const compile = (type: number, src: string): WebGLShader | null => {
       const sh = gl.createShader(type);
       if (!sh) return null;
@@ -300,19 +328,18 @@ export function startSmoke(canvas: HTMLCanvasElement): () => void {
     };
     const vs = compile(gl.VERTEX_SHADER, SMOKE_VERT_GL);
     const fs = compile(gl.FRAGMENT_SHADER, SMOKE_FRAG_GL);
-    if (!vs || !fs) { canvas.remove(); return; }
+    if (!vs || !fs) return false;
     const prog = gl.createProgram();
-    if (!prog) { canvas.remove(); return; }
+    if (!prog) return false;
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       const info = gl.getProgramInfoLog(prog);
       logError('Smoke', 'Program link failed: %s', info);
-      canvas.remove();
-      return;
+      return false;
     }
-    log('Smoke', 'Shader program linked successfully');
+    log('Smoke', 'WebGL1 path active');
     gl.useProgram(prog);
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -338,27 +365,118 @@ export function startSmoke(canvas: HTMLCanvasElement): () => void {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
     stopRender = () => gl.getExtension('WEBGL_lose_context')?.loseContext();
-  })();
+    backend = 'webgl';
+    return true;
+  }
 
-  function onVisibility(): void {
-    if (document.hidden) {
-      running = false;
-      cancelAnimationFrame(raf);
-    }
-    // resumes automatically on next mousemove
+  function onGpuLost(reason: string): void {
+    if (disposed || backend !== 'webgpu') return;
+    logError('Smoke', 'WebGPU device lost (%s) — falling back to WebGL1', reason);
+    if (!initWebGL()) teardown();
   }
 
   resize();
-  window.addEventListener('resize', resize);
-  document.addEventListener('mousemove', onMove, { passive: true });
-  document.addEventListener('visibilitychange', onVisibility);
+
+  // ---- WebGPU path with WebGL1 fallback ----
+  async function initBackends(): Promise<void> {
+    log('Smoke', 'attempting WebGPU init...');
+    const gpuCtx = await tryInitWebGPU(canvas);
+    if (disposed) return;
+    if (gpuCtx) {
+      log('Smoke', 'WebGPU path active (format: %s)', gpuCtx.format);
+      const { device, context, format } = gpuCtx;
+      // M2: surface WGSL/pipeline validation errors synchronously-ish and
+      // fall through to WebGL1 instead of leaving a blank canvas.
+      device.pushErrorScope('validation');
+      const module = device.createShaderModule({ code: SMOKE_WGSL + FULLSCREEN_VERT_WGSL });
+      const pipeline = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module, entryPoint: 'vs_main' },
+        fragment: {
+          module,
+          entryPoint: 'fs_main',
+          targets: [
+            {
+              format,
+              blend: {
+                color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+                alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+              },
+            },
+          ],
+        },
+      });
+      const ubo = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: ubo } }],
+      });
+      const validationError = await device.popErrorScope();
+      if (disposed) {
+        try { device.destroy(); } catch { /* already lost */ }
+        return;
+      }
+      if (!validationError) {
+        const uniforms = new Float32Array(8);
+        renderFrame = (time) => {
+          uniforms[0] = canvas.width;
+          uniforms[1] = canvas.height;
+          uniforms[2] = p.x;
+          uniforms[3] = p.y;
+          uniforms[4] = time;
+          uniforms[5] = p.intensity;
+          device.queue.writeBuffer(ubo, 0, uniforms);
+          const enc = device.createCommandEncoder();
+          const pass = enc.beginRenderPass({
+            colorAttachments: [
+              {
+                view: context.getCurrentTexture().createView(),
+                clearValue: { r: 0, g: 0, b: 0, a: 0 },
+                loadOp: 'clear',
+                storeOp: 'store',
+              },
+            ],
+          });
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, bindGroup);
+          pass.draw(3);
+          pass.end();
+          device.queue.submit([enc.finish()]);
+        };
+        stopRender = () => {
+          try { device.destroy(); } catch { /* already lost */ }
+        };
+        backend = 'webgpu';
+        gpuCtx.onLost = (reason) => onGpuLost(reason);
+        ready();
+        return;
+      }
+      logError('Smoke', 'WebGPU pipeline validation failed: %s', validationError.message);
+      try { device.destroy(); } catch { /* already lost */ }
+    }
+
+    // ---- WebGL1 fallback ----
+    log('Smoke', 'WebGPU unavailable, falling back to WebGL1...');
+    if (!initWebGL()) {
+      teardown();
+      return;
+    }
+    ready();
+  }
+
+  void initBackends().catch((e) => {
+    logError('Smoke', 'backend setup threw', e);
+    if (disposed || loaded) return;
+    if (!initWebGL()) teardown();
+    else ready();
+  });
 
   return () => {
-    disposed = true;
-    cancelAnimationFrame(raf);
-    window.removeEventListener('resize', resize);
-    document.removeEventListener('mousemove', onMove);
-    document.removeEventListener('visibilitychange', onVisibility);
+    cleanup();
     stopRender?.();
+    stopRender = null;
+    renderFrame = null;
+    backend = null;
+    loaded = false;
   };
 }

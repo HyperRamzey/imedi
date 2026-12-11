@@ -7,6 +7,12 @@ export async function copyToClipboard(text: string): Promise<boolean> {
       /* fall through to legacy path */
     }
   }
+  // The hidden textarea steals focus; remember where it was so dialogs opened
+  // right after the copy still return focus to their real trigger (F5).
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const restoreFocus = (): void => {
+    if (previousFocus?.isConnected) previousFocus.focus();
+  };
   const ta = document.createElement('textarea');
   ta.value = text;
   ta.style.position = 'fixed';
@@ -21,9 +27,11 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     // verifying the "clipboard denied" recovery flow still works.
     const ok = document.execCommand('copy');
     ta.remove();
+    restoreFocus();
     return ok;
   } catch {
     ta.remove();
+    restoreFocus();
     return false;
   }
 }

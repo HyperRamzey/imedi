@@ -5,7 +5,7 @@
  * Uses a simple if-guard that Vite's treeshaking will eliminate when
  * ENABLE_LOGGING is a compile-time const false.
  */
-export const ENABLE_LOGGING = true; // ← flip to false to disable all logging
+export const ENABLE_LOGGING = false; // production: keep the console quiet (F15)
 
 function now(): string {
   const d = new Date();

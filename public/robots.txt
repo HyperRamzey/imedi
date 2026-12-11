@@ -1,4 +1,4 @@
-# robots.txt for xlam HUB — https://hyperramzey.github.io/imedi/
+# robots.txt for xlam HUB — https://hyperramzey.github.io/
 User-agent: *
 Allow: /
 
@@ -18,4 +18,17 @@ Allow: /
 User-agent: facebookexternalhit
 Allow: /
 
+# One robots.txt controls the whole hyperramzey.github.io origin; crawlers
+# ignore the copies under each project path, so every site's sitemap is
+# advertised here. Root sitemap first.
+Sitemap: https://hyperramzey.github.io/sitemap.xml
+Sitemap: https://hyperramzey.github.io/cahese/sitemap.xml
+Sitemap: https://hyperramzey.github.io/cik/sitemap.xml
+Sitemap: https://hyperramzey.github.io/drain/sitemap.xml
+Sitemap: https://hyperramzey.github.io/draining/sitemap.xml
+Sitemap: https://hyperramzey.github.io/hapumu/sitemap.xml
 Sitemap: https://hyperramzey.github.io/imedi/sitemap.xml
+Sitemap: https://hyperramzey.github.io/ksu/sitemap.xml
+Sitemap: https://hyperramzey.github.io/ksus/sitemap.xml
+Sitemap: https://hyperramzey.github.io/xaz/sitemap.xml
+Sitemap: https://hyperramzey.github.io/xhub/sitemap.xml

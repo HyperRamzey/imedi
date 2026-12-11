@@ -44,10 +44,13 @@ The file `.github/workflows/deploy.yml` does the following:
 
 | Job        | What it does                                                     |
 |------------|------------------------------------------------------------------|
-| `build`    | Checks out code, installs Node 22 + npm, runs `npm ci` then `npm run build` (TypeScript check + Vite bundle), uploads the `dist/` directory as an artifact. |
-| `deploy`   | After `build` succeeds, deploys the artifact to GitHub Pages using `actions/deploy-pages@v4`. |
+| `build`    | Checks out code, installs Node 24 + npm, runs `npm ci` then `npm run build` (TypeScript check + Vite bundle), uploads the `dist/` directory as an artifact. |
+| `deploy`   | After `build` succeeds, deploys the artifact to GitHub Pages using `actions/deploy-pages@v5`. |
 
-The `base: './'` in `vite.config.ts` ensures the bundle works at **any** path — both `<user>.github.io` and project pages at `<user>.github.io/<repo>/`.
+`vite.config.ts` derives `base` from the repository name at build time: `/<repo>/` for
+project pages, `/` for the `<user>.github.io` user page (the special case that prevents
+the `MIME type text/html` blank-page failure), and `./` when `GITHUB_REPOSITORY` is unset
+(local builds).
 
 ### Triggers
 
@@ -85,7 +88,11 @@ This starts a local server on `http://localhost:4173`.
 
 ## Troubleshooting
 
-- **404 on pages** — make sure `base: './'` is set in `vite.config.ts` (it already is).
+- **404 on pages** — check the built `index.html`: project pages must reference
+  `/<repo>/assets/…`, the user page `/assets/…`. A `text/html` content type on a `.js`
+  URL means the base path is wrong.
+- **Pages 404 while the repo is private** — Pages on private repositories needs a paid
+  GitHub plan; on the free plan the repository must be public.
 - **Blank page** — check the browser console for errors. The build step (`npm run build`) catches TypeScript errors before deploy.
 - **Old version showing** — clear your browser cache or do a hard refresh (Ctrl+Shift+R / Cmd+Shift+R).
 - **Workflow stuck** — go to Actions → your workflow run → check the logs for errors.

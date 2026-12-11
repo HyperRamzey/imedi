@@ -1,6 +1,65 @@
 /** Flyout menu, back-to-top, edge-swipe to open menu, swipe-to-dismiss prompts. */
 import { showModal } from './cards';
 
+const DISMISS_MS = 14 * 24 * 60 * 60 * 1000; // 14-day prompt dismissal
+const memoryDismissals = new Set<string>();
+
+function storageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null; // storage blocked/private mode — in-memory state still works
+  }
+}
+
+function storageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* in-memory fallback covers this session */
+  }
+}
+
+function storageRemove(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    /* non-fatal */
+  }
+}
+
+/** True while a prompt id is dismissed (memory for this session, timestamp on disk). */
+export function isPromptDismissed(id: string): boolean {
+  if (memoryDismissals.has(id)) return true;
+  const raw = storageGet(`${id}_dismissed`);
+  if (raw === null) return false;
+  const at = Number(raw);
+  if (!Number.isFinite(at)) {
+    // Legacy `"true"` flag from before timestamps — retire it so the 14-day
+    // window starts from the next dismissal instead of hiding the prompt forever.
+    storageRemove(`${id}_dismissed`);
+    return false;
+  }
+  return Date.now() - at < DISMISS_MS;
+}
+
+/** Persist a dismissal without letting blocked storage break the UI. */
+export function markPromptDismissed(id: string): void {
+  memoryDismissals.add(id);
+  storageSet(`${id}_dismissed`, String(Date.now()));
+}
+
+/** Keep body.overlay-open true while the flyout, a modal, or the lightbox is up
+ *  (the constellation pauses on this class). Idempotent so the flyout and the
+ *  dialogs cannot clear each other's state. */
+export function syncOverlayOpen(): void {
+  const flyout = document.getElementById('flyout-menu');
+  const layerOpen =
+    (flyout?.classList.contains('open') ?? false) ||
+    document.querySelector('.modal-overlay.visible, .image-overlay.active') !== null;
+  document.body.classList.toggle('overlay-open', layerOpen);
+}
+
 export function setupChrome(): void {
   const menuBtn = document.getElementById('menu-btn') as HTMLButtonElement;
   const flyout = document.getElementById('flyout-menu') as HTMLElement;
@@ -11,6 +70,7 @@ export function setupChrome(): void {
   function setMenu(open: boolean): void {
     flyout.classList.toggle('open', open);
     menuBtn.setAttribute('aria-expanded', String(open));
+    syncOverlayOpen();
   }
 
   menuBtn.addEventListener('click', (e) => {
@@ -31,8 +91,11 @@ export function setupChrome(): void {
 
   faqLink.addEventListener('click', (e) => {
     e.preventDefault();
-    showModal(executorModal);
+    // Close the drawer first: showModal captures the focus origin, and a link
+    // inside the translated-off-screen menu would send focus back off-screen.
     setMenu(false);
+    menuBtn.focus();
+    showModal(executorModal);
   });
 
   // Back-to-top — rAF-throttled scroll listener
@@ -123,6 +186,8 @@ export function dismissPromptEl(el: HTMLElement): void {
   el.classList.remove('show');
   el.style.transform = 'translateY(100px) translateZ(0)';
   el.style.opacity = '0';
-  localStorage.setItem(`${el.id}_dismissed`, 'true');
+  // Schedule removal before touching storage: a blocked localStorage must not
+  // leave an invisible, still-interactive prompt node behind (F10).
   window.setTimeout(() => el.remove(), 300);
+  markPromptDismissed(el.id);
 }
