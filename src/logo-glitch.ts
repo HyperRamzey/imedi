@@ -1,47 +1,128 @@
 /**
- * Randomly triggers the glitch effect on the logo text.
- * Every 2–5 seconds there's a 50% chance of a short glitch burst (~0.6s).
+ * Diegetic glitch effect on the header wordmark and bottle indicator:
+ *  - immediate 380ms burst on xlam:copy-pulse (script copied)
+ *  - hover-reactive burst on .site-header__brand pointerenter (1200ms cooldown)
+ *  - subtle idle burst every 10–20s (45% chance)
  *
- * Desktop-only (the glitch animates clip-path/text-shadow, a paint-heavy
- * burst on phones), bails under prefers-reduced-motion, and never schedules
- * while the tab is hidden (M8).
+ * Fine-pointer only (the glitch animates clip-path/text-shadow, a paint-heavy
+ * burst on phones), honours live prefers-reduced-motion changes, and pauses
+ * cleanly whenever the tab is hidden or an overlay is open.
  */
 
-(function init(): void {
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  if (window.matchMedia('(hover: none), (pointer: coarse)').matches) return;
+const BURST_MS = 380;
+const HOVER_COOLDOWN_MS = 1200;
+const IDLE_MIN_MS = 10_000;
+const IDLE_SPAN_MS = 10_000;
+const IDLE_CHANCE = 0.45;
+
+export function startLogoGlitch(): () => void {
+  const fineMql = window.matchMedia('(hover: hover) and (pointer: fine)');
+  if (!fineMql.matches) return () => {};
 
   const found = document.querySelector<HTMLElement>('.lamhub-text');
-  if (!found) return;
+  if (!found) return () => {};
   const el: HTMLElement = found;
+  const bottle = document.getElementById('logo-bottle');
+  const brand = document.querySelector<HTMLElement>('.site-header__brand');
 
-  const GLITCH_DUR = 600; // ms the glitch class stays on
+  const reducedMql = window.matchMedia('(prefers-reduced-motion: reduce)');
   let timer = 0;
   let hideTimer = 0;
+  let lastBurstAt = -HOVER_COOLDOWN_MS;
+  let disposed = false;
 
-  function schedule(): void {
-    timer = window.setTimeout(() => {
-      timer = 0;
-      // Visibility handler reschedules when the tab comes back.
-      if (document.hidden) return;
-      // 50% chance
-      if (Math.random() < 0.5) {
-        el.classList.add('glitching');
-        window.clearTimeout(hideTimer);
-        hideTimer = window.setTimeout(() => el.classList.remove('glitching'), GLITCH_DUR);
-      }
-      schedule(); // always reschedule
-    }, 2000 + Math.random() * 3000);
+  function isPaused(): boolean {
+    return (
+      disposed ||
+      reducedMql.matches ||
+      !fineMql.matches ||
+      document.hidden ||
+      document.body.classList.contains('overlay-open')
+    );
   }
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
+  function stop(): void {
+    if (timer) {
       window.clearTimeout(timer);
       timer = 0;
-    } else if (!timer) {
+    }
+    if (hideTimer) {
+      window.clearTimeout(hideTimer);
+      hideTimer = 0;
+    }
+    el.classList.remove('glitching');
+    bottle?.classList.remove('brand-surge');
+  }
+
+  function triggerBurst(force = false): void {
+    if (isPaused()) return;
+    const now = performance.now();
+    if (!force && now - lastBurstAt < HOVER_COOLDOWN_MS) return;
+    lastBurstAt = now;
+    el.classList.add('glitching');
+    bottle?.classList.add('brand-surge');
+    if (hideTimer) window.clearTimeout(hideTimer);
+    hideTimer = window.setTimeout(() => {
+      hideTimer = 0;
+      el.classList.remove('glitching');
+      bottle?.classList.remove('brand-surge');
+    }, BURST_MS);
+  }
+
+  function schedule(): void {
+    if (timer || isPaused()) return;
+    timer = window.setTimeout(() => {
+      timer = 0;
+      if (isPaused()) {
+        stop();
+        return;
+      }
+      if (Math.random() < IDLE_CHANCE) {
+        triggerBurst(false);
+      }
+      schedule();
+    }, IDLE_MIN_MS + Math.random() * IDLE_SPAN_MS);
+  }
+
+  function sync(): void {
+    if (isPaused()) {
+      stop();
+    } else {
       schedule();
     }
+  }
+
+  const onCopyPulse = (): void => {
+    triggerBurst(true);
+  };
+
+  const onBrandEnter = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') return;
+    triggerBurst(false);
+  };
+
+  const overlayObserver = new MutationObserver(sync);
+  overlayObserver.observe(document.body, {
+    attributes: true,
+    attributeFilter: ['class'],
   });
 
-  schedule();
-})();
+  window.addEventListener('xlam:copy-pulse', onCopyPulse);
+  brand?.addEventListener('pointerenter', onBrandEnter, { passive: true });
+  document.addEventListener('visibilitychange', sync);
+  reducedMql.addEventListener('change', sync);
+  fineMql.addEventListener('change', sync);
+
+  sync();
+
+  return () => {
+    disposed = true;
+    stop();
+    overlayObserver.disconnect();
+    window.removeEventListener('xlam:copy-pulse', onCopyPulse);
+    brand?.removeEventListener('pointerenter', onBrandEnter);
+    document.removeEventListener('visibilitychange', sync);
+    reducedMql.removeEventListener('change', sync);
+    fineMql.removeEventListener('change', sync);
+  };
+}

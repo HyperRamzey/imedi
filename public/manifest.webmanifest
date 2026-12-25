@@ -1,5 +1,5 @@
 {
-  "id": "./",
+  "id": "/imedi/",
   "name": "xlam HUB",
   "short_name": "xlamHUB",
   "description": "Free Adopt Me script hub for Roblox — auto farm, pet spawner, trade checker and more.",
@@ -10,9 +10,8 @@
   "lang": "en",
   "dir": "ltr",
   "categories": ["games", "utilities"],
-  "background_color": "#0b0d1e",
-  "theme_color": "#0b0d1e",
-  "prefer_related_applications": false,
+  "background_color": "#070d14",
+  "theme_color": "#070d14",
   "icons": [
     { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },

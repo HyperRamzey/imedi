@@ -20,28 +20,36 @@
     (function () {
       var m = document.querySelector('meta[name="x-build"]'), b = m && m.content;
       if (!b || b.indexOf('__') === 0) return; // dev / unstamped
-      function seen(id) { try { return sessionStorage.getItem('xlam:build:' + id) === '1'; } catch (e) { return false; } }
-      function mark(id) { try { sessionStorage.setItem('xlam:build:' + id, '1'); } catch (e) {} }
+      var scope = '/';
+      try { scope = new URL('.', document.baseURI).pathname; } catch (e) {}
+      var reloadedFor = null;
+      try {
+        var h = new URL(location.href);
+        reloadedFor = h.searchParams.get('v');
+        if (reloadedFor !== null) {
+          h.searchParams.delete('v');
+          history.replaceState(history.state, '', h.pathname + h.search + h.hash);
+        }
+      } catch (e) {}
+      function seen(id) { try { return sessionStorage.getItem('xlam:build:' + scope + ':' + id) === '1'; } catch (e) { return false; } }
+      function mark(id) { try { sessionStorage.setItem('xlam:build:' + scope + ':' + id, '1'); } catch (e) {} }
       function check() {
         if (navigator.onLine === false) return;
-        var u = new URL('version.json', document.baseURI);
-        u.searchParams.set('_', Date.now().toString(36));
-        fetch(u.href, { cache: 'no-store', credentials: 'same-origin' })
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (v) {
-            if (!v || !v.build || v.build === b || seen(v.build)) return;
-            if (new URL(location.href).searchParams.get('v') === v.build) return;
-            mark(v.build);
-            var n = new URL(location.href);
-            n.searchParams.set('v', v.build);
-            location.replace(n.href);
-          })
-          .catch(function () {});
-      }
-      var h = new URL(location.href);
-      if (h.searchParams.has('v')) {
-        h.searchParams.delete('v');
-        history.replaceState(history.state, '', h.pathname + h.search + h.hash);
+        try {
+          var u = new URL('version.json', document.baseURI);
+          u.searchParams.set('_', Date.now().toString(36));
+          fetch(u.href, { cache: 'no-store', credentials: 'same-origin' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (v) {
+              if (!v || !v.build || v.build === b || seen(v.build)) return;
+              if (reloadedFor === v.build) return;
+              mark(v.build);
+              var n = new URL(location.href);
+              n.searchParams.set('v', v.build);
+              location.replace(n.href);
+            })
+            .catch(function () {});
+        } catch (e) {}
       }
       if (document.readyState === 'complete') check();
       else addEventListener('load', check, { once: true });
@@ -52,11 +60,8 @@
   <!-- ============ PRIMARY SEO ============ -->
   <title>xlam HUB — Free Adopt Me Scripts 2026 (Auto Farm, Pet Spawner, Trade)</title>
   <meta name="description" content="xlam HUB is a free Adopt Me script hub for Roblox. Copy working auto farm, pet spawner, trade value checker, trade bypass, and FPS boost scripts. Updated 2026, works on Delta, Arceus, Codex, Wave and more executors.">
-  <meta name="keywords" content="adopt me script, adopt me scripts, roblox adopt me, adopt me auto farm, adopt me pet spawner, adopt me trade bypass, adopt me hack, xlam hub, adopt me exploit, free roblox scripts, delta executor scripts, adopt me 2026, roblox script hub">
   <meta name="author" content="HyperRamzey">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
-  <meta name="googlebot" content="index, follow">
-  <meta name="rating" content="general">
   <meta name="application-name" content="xlam HUB">
   <link rel="canonical" href="https://hyperramzey.github.io/imedi/">
 
@@ -69,8 +74,8 @@
   <meta property="og:image" content="https://hyperramzey.github.io/imedi/preview.png">
   <meta property="og:image:secure_url" content="https://hyperramzey.github.io/imedi/preview.png">
   <meta property="og:image:type" content="image/png">
-  <meta property="og:image:width" content="1264">
-  <meta property="og:image:height" content="569">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="xlam HUB — Adopt Me script hub interface">
   <meta property="og:locale" content="en_US">
 
@@ -83,9 +88,9 @@
 
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icons/icon-192.png" sizes="192x192" type="image/png">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
   <link rel="preload" href="fonts/anton-400.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="dns-prefetch" href="https://mirrors.creativecommons.org">
 
   <!-- ============ STRUCTURED DATA (JSON-LD) ============ -->
   <script type="application/ld+json">
@@ -99,15 +104,7 @@
         "name": "xlam HUB",
         "description": "Free Adopt Me script hub for Roblox — auto farm, pet spawner, trade checker and more.",
         "inLanguage": "en",
-        "publisher": { "@id": "https://hyperramzey.github.io/imedi/#org" },
-        "potentialAction": {
-          "@type": "SearchAction",
-          "target": {
-            "@type": "EntryPoint",
-            "urlTemplate": "https://hyperramzey.github.io/imedi/?q={search_term_string}"
-          },
-          "query-input": "required name=search_term_string"
-        }
+        "publisher": { "@id": "https://hyperramzey.github.io/imedi/#org" }
       },
       {
         "@type": "Organization",
@@ -133,34 +130,13 @@
             { "@type": "ListItem", "position": 3, "name": "Adopt Me - Trade Value Checker", "url": "https://hyperramzey.github.io/imedi/?s=trade-checker" },
             { "@type": "ListItem", "position": 4, "name": "Adopt Me - Trade Bypass", "url": "https://hyperramzey.github.io/imedi/?s=trade-bypass" },
             { "@type": "ListItem", "position": 5, "name": "Adopt Me - Food Money Exploit", "url": "https://hyperramzey.github.io/imedi/?s=food-money" },
-            { "@type": "ListItem", "position": 6, "name": "Adopt Me - FPS Boost & Unlock", "url": "https://hyperramzey.github.io/imedi/?s=fps-boost" },
+            { "@type": "ListItem", "position": 6, "name": "Adopt Me - FPS Boost & Unlock, Better Graphics, Shaders", "url": "https://hyperramzey.github.io/imedi/?s=fps-boost" },
             { "@type": "ListItem", "position": 7, "name": "Adopt Me - Axonic Keyless Hub", "url": "https://hyperramzey.github.io/imedi/?s=axonic-keyless" },
             { "@type": "ListItem", "position": 8, "name": "Adopt Me - Snowy Hub Autofarm", "url": "https://hyperramzey.github.io/imedi/?s=snowy-hub" },
             { "@type": "ListItem", "position": 9, "name": "Adopt Me - Forge Hub Full Tasks", "url": "https://hyperramzey.github.io/imedi/?s=forge-hub" },
             { "@type": "ListItem", "position": 10, "name": "Adopt Me - DP Hub House Clone", "url": "https://hyperramzey.github.io/imedi/?s=dp-hub" }
           ]
         }
-      },
-      {
-        "@type": "FAQPage",
-        "@id": "https://hyperramzey.github.io/imedi/#faq",
-        "mainEntity": [
-          {
-            "@type": "Question",
-            "name": "Is xlam HUB free?",
-            "acceptedAnswer": { "@type": "Answer", "text": "Yes. Every Adopt Me script on xlam HUB is free to copy and use." }
-          },
-          {
-            "@type": "Question",
-            "name": "Which executors do the Adopt Me scripts work on?",
-            "acceptedAnswer": { "@type": "Answer", "text": "The scripts work on popular Roblox executors including Delta, Arceus, Codex, Wave, Swift, Flux and more on Android, iOS, PC and Mac." }
-          },
-          {
-            "@type": "Question",
-            "name": "How do I use an Adopt Me script from xlam HUB?",
-            "acceptedAnswer": { "@type": "Answer", "text": "Click Copy Script on any card to copy the loadstring, then paste and execute it in your Roblox executor while Adopt Me is open." }
-          }
-        ]
       }
     ]
   }
@@ -186,7 +162,7 @@
       <h2>Available Adopt Me scripts</h2>
       <ul>
         <li>Eclipse Hub - Adopt Me Autofarm</li>
-        <li>Adopt Me - Pet Spawner (Visual Only)</li>
+        <li>Adopt Me - Pet Spawner (Visual)</li>
         <li>Adopt Me - Trade Value Checker</li>
         <li>Adopt Me - Trade Bypass</li>
         <li>Adopt Me - Food Money Exploit</li>
@@ -232,7 +208,7 @@
   <button id="menu-btn" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="flyout-menu">
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
   </button>
-  <nav id="flyout-menu" aria-label="Settings menu">
+  <nav id="flyout-menu" aria-label="Settings menu" inert>
     <div class="flyout-content">
       <p class="flyout-label">Settings</p>
       <button id="install-pwa" type="button" hidden>
@@ -243,10 +219,15 @@
         <svg class="animated-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.89 2 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
         Enable Notifications
       </button>
+      <button id="shortcuts-toggle" type="button" aria-pressed="true">
+        <svg class="animated-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 5H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm-9 3h2v2h-2V8zm0 3h2v2h-2v-2zM8 8h2v2H8V8zm0 3h2v2H8v-2zm-1 2H5v-2h2v2zm0-3H5V8h2v2zm9 7H8v-2h8v2zm0-4h-2v-2h2v2zm0-3h-2V8h2v2zm3 3h-2v-2h2v2zm0-3h-2V8h2v2z"/></svg>
+        Keyboard shortcuts
+      </button>
       <p class="flyout-label">Information</p>
       <a href="#executors" id="faq-link">
         <svg class="animated-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 17h-2v-2h2v2zm2.07-7.75l-.9.92C13.45 12.9 13 13.5 13 15h-2v-.5c0-1.1.45-2.1 1.17-2.83l1.24-1.26c.37-.36.59-.86.59-1.41 0-1.1-.9-2-2-2s-2 .9-2 2H8c0-2.21 1.79-4 4-4s4 1.79 4 4c0 .88-.36 1.68-.93 2.25z"/></svg>
         FAQ / Executors
+        <kbd class="flyout-kbd" aria-hidden="true">?</kbd>
       </a>
     </div>
   </nav>
@@ -256,7 +237,17 @@
     <div class="site-header__inner">
       <div class="site-header__brand">
         <div id="logo-bottle" aria-hidden="true">
-          <div class="bottle"><div class="bottle-smoke"></div><div class="stick"></div></div>
+          <svg class="brand-cartridge" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4.5 2H16L21 7V20.5A1.5 1.5 0 0 1 19.5 22H4.5A1.5 1.5 0 0 1 3 20.5V3.5A1.5 1.5 0 0 1 4.5 2Z" fill="#131a23" stroke="#677688" stroke-width="1.35" stroke-linejoin="round"/>
+            <rect x="6" y="4.2" width="7.5" height="1.2" rx="0.6" fill="#677688"/>
+            <rect x="6" y="7" width="12" height="8.5" rx="1.25" fill="#070d14" stroke="#232d3b" stroke-width="1"/>
+            <path d="M8.2 9.5L10.8 11.25L8.2 13" stroke="#2de2e6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="12.2" y="12.1" width="3.6" height="1.4" rx="0.4" fill="#2de2e6"/>
+            <rect x="6.3" y="18.2" width="1.8" height="3.1" rx="0.4" fill="#25a8ae"/>
+            <rect x="9.5" y="18.2" width="1.8" height="3.1" rx="0.4" fill="#25a8ae"/>
+            <rect x="12.7" y="18.2" width="1.8" height="3.1" rx="0.4" fill="#25a8ae"/>
+            <rect x="15.9" y="18.2" width="1.8" height="3.1" rx="0.4" fill="#25a8ae"/>
+          </svg>
         </div>
         <span class="wordmark lamhub-text">xlam HUB<span class="wordmark__dot">.</span></span>
       </div>
@@ -266,16 +257,8 @@
 
   <!-- ============ MAIN ============ -->
   <main id="main-content">
-    <button id="free-pet-placard" class="placard" type="button">
-      <svg class="animated-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 6h-2.18c.11-.31.18-.65.18-1a2.996 2.996 0 0 0-5.5-1.65l-.5.67-.5-.68A3.007 3.007 0 0 0 6 5c0 .35.07.69.18 1H4c-1.11 0-1.99.89-1.99 2L2 19c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-5-2c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zM9 5c0-.55.45-1 1-1s1 .45 1 1-.45 1-1 1-1-.45-1-1zm11 14H4v-2h16v2zm0-5H4V8h5.08L7 10.83 8.62 12 11 8.76l1-1.36 1 1.36L15.38 12 17 10.83 14.92 8H20v6z"/></svg>
-      Get a free pet
-    </button>
-    <button id="back-to-top" type="button" aria-label="Back to top">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
-    </button>
-
     <div class="hero">
-      <p class="hero__eyebrow">Adopt Me scripts</p>
+      <p class="hero__eyebrow">xlam HUB · Roblox catalogue</p>
       <h1 class="hero__title">Adopt Me scripts.</h1>
       <p class="hero__tagline dancing-text">Ten working scripts. Copy, paste, play.</p>
     </div>
@@ -284,20 +267,30 @@
       <svg class="search-container__icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
       <label class="visually-hidden" for="search-bar">Search for scripts</label>
       <input type="search" id="search-bar" placeholder="Search scripts…" autocomplete="off" title="Press / to focus">
+      <button id="search-clear-btn" class="search-clear-btn" type="button" aria-label="Clear search" hidden>&times;</button>
+      <kbd class="search-kbd" aria-hidden="true">/</kbd>
     </div>
 
-    <div class="scripts-container" id="scripts-container">
-      <!-- cards rendered by src/cards.ts from src/data.ts -->
-    </div>
+    <div id="category-filters" class="category-filters" role="group" aria-label="Filter scripts by category"></div>
+
+    <div class="scripts-container" id="scripts-container"><!-- cards rendered by src/cards.ts from src/data.ts --></div>
     <p id="no-results" hidden>No scripts match your search. <button id="clear-search" class="link-btn" type="button">Clear search</button></p>
     <p id="search-status" class="visually-hidden" role="status" aria-live="polite"></p>
     <p id="copy-status" class="visually-hidden" role="status" aria-live="polite"></p>
 
+    <button id="free-pet-placard" class="placard" type="button">
+      <svg class="animated-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 6h-2.18c.11-.31.18-.65.18-1a2.996 2.996 0 0 0-5.5-1.65l-.5.67-.5-.68A3.007 3.007 0 0 0 6 5c0 .35.07.69.18 1H4c-1.11 0-1.99.89-1.99 2L2 19c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-5-2c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zM9 5c0-.55.45-1 1-1s1 .45 1 1-.45 1-1 1-1-.45-1-1zm11 14H4v-2h16v2zm0-5H4V8h5.08L7 10.83 8.62 12 11 8.76l1-1.36 1 1.36L15.38 12 17 10.83 14.92 8H20v6z"/></svg>
+      Get a free pet
+    </button>
+    <button id="back-to-top" type="button" aria-label="Back to top" inert>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+    </button>
+
     <footer>
       <p>
-        <a href="https://hyperramzey.github.io/">xlam HUB</a> © 2026 by
+        <a href="https://hyperramzey.github.io/imedi/">xlam HUB</a> © 2026 by
         <a href="https://github.com/HyperRamzey">HyperRamzey</a> is licensed under
-        <a href="https://creativecommons.org/licenses/by-nc-nd/4.0/">CC BY-NC-ND 4.0</a><img src="https://mirrors.creativecommons.org/presskit/icons/cc.svg" alt="CC" width="22" height="22" loading="lazy" decoding="async"><img src="https://mirrors.creativecommons.org/presskit/icons/by.svg" alt="BY" width="22" height="22" loading="lazy" decoding="async"><img src="https://mirrors.creativecommons.org/presskit/icons/nc.svg" alt="NC" width="22" height="22" loading="lazy" decoding="async"><img src="https://mirrors.creativecommons.org/presskit/icons/nd.svg" alt="ND" width="22" height="22" loading="lazy" decoding="async">
+        <a href="https://creativecommons.org/licenses/by-nc-nd/4.0/">CC BY-NC-ND 4.0</a><span class="cc-badges" aria-hidden="true"><svg class="cc-badge" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 1.8a8.2 8.2 0 1 1 0 16.4 8.2 8.2 0 0 1 0-16.4zm-1.1 5.6a3 3 0 0 0-2.6-1.4c-1.8 0-3 1.4-3 3.9s1.2 4 3 4c1.2 0 2.1-.6 2.7-1.5l-1.3-.8c-.3.5-.8.8-1.3.8-.9 0-1.4-.8-1.4-2.5s.5-2.4 1.4-2.4c.6 0 1 .3 1.2.8l1.3-.9zm6.2 0a3 3 0 0 0-2.6-1.4c-1.8 0-3 1.4-3 3.9s1.2 4 3 4c1.2 0 2.1-.6 2.7-1.5l-1.3-.8c-.3.5-.8.8-1.3.8-.9 0-1.4-.8-1.4-2.5s.5-2.4 1.4-2.4c.6 0 1 .3 1.2.8l1.3-.9z"/></svg><svg class="cc-badge" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 1.8a8.2 8.2 0 1 1 0 16.4 8.2 8.2 0 0 1 0-16.4zm0 2.3a1.65 1.65 0 1 0 0 3.3 1.65 1.65 0 0 0 0-3.3zm-2.4 4c-.7 0-1.2.5-1.2 1.2v3.2h1.2V18h4.8v-3.5h1.2v-3.2c0-.7-.5-1.2-1.2-1.2H9.6z"/></svg><svg class="cc-badge" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 1.8a8.2 8.2 0 0 1 6.4 13.3L6.9 5.6A8.1 8.1 0 0 1 12 3.8zm-6.4 3.1l11.5 11.5A8.2 8.2 0 0 1 5.6 6.9zM12.7 7h-1.4v1.1c-1.2.2-2.1 1-2.1 2.1 0 1.3.9 1.9 2.3 2.3l.6.2c.8.2 1.1.5 1.1 1s-.5.9-1.2.9c-.8 0-1.4-.3-1.8-.9l-1.1 1c.5.7 1.3 1.2 2.2 1.3V17h1.4v-1.1c1.3-.2 2.1-1 2.1-2.2 0-1.2-.8-1.9-2.3-2.3l-.6-.2c-.7-.2-1-.5-1-.9s.4-.8 1.1-.8c.6 0 1.1.2 1.5.7l1-.9c-.4-.6-1.1-1-1.8-1.1V7z"/></svg><svg class="cc-badge" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 1.8a8.2 8.2 0 1 1 0 16.4 8.2 8.2 0 0 1 0-16.4zM8 9.2v1.8h8V9.2H8zm0 3.8v1.8h8V13H8z"/></svg></span>
       </p>
     </footer>
   </main>
@@ -305,10 +298,31 @@
   <!-- ============ MODALS ============ -->
   <div id="script-detail-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-title" hidden>
     <div class="modal-content">
-      <button class="close-modal" type="button" aria-label="Close">&times;</button>
-      <h2 id="modal-title">Script details</h2>
+      <div class="modal-sheet-handle" aria-hidden="true"><span class="modal-sheet-handle__pill"></span></div>
+      <div class="modal-header">
+        <h2 id="modal-title">Script details</h2>
+        <button class="close-modal" type="button" aria-label="Close">&times;</button>
+      </div>
       <div class="image-gallery" id="modal-image-gallery"></div>
       <p id="modal-description"></p>
+      <div class="code-strip" id="modal-code-strip">
+        <div class="code-strip__bar">
+          <span class="code-strip__lang"><span class="live-dot" aria-hidden="true"></span>LUAU · LOADSTRING</span>
+          <button class="code-strip__copy" id="modal-inline-copy" type="button" aria-label="Copy Lua loadstring">Copy</button>
+        </div>
+        <pre class="code-strip__pre"><code id="modal-code-content" tabindex="0" aria-label="Lua loadstring code, click to select"></code></pre>
+      </div>
+      <div class="executor-strip" id="modal-executors" role="group" aria-label="Compatible executors">
+        <span class="executor-strip__label">WORKS ON</span>
+        <ul class="executor-pills">
+          <li class="exec-pill">Delta</li>
+          <li class="exec-pill">Arceus</li>
+          <li class="exec-pill">Codex</li>
+          <li class="exec-pill">Wave</li>
+          <li class="exec-pill">Swift</li>
+          <li class="exec-pill exec-pill--action"><button type="button" id="modal-all-executors">All 18 &rarr;</button></li>
+        </ul>
+      </div>
       <div class="modal-actions">
         <button id="modal-copy-btn" class="btn copy-btn wide" type="button" data-label="Copy script">Copy script</button>
         <button id="modal-share-btn" class="btn secondary-btn" type="button">Share</button>
@@ -318,8 +332,11 @@
 
   <div id="pet-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="pet-modal-title" hidden>
     <div class="modal-content">
-      <button class="close-modal" type="button" aria-label="Close">&times;</button>
-      <h2 id="pet-modal-title">Get Your Free Pet!</h2>
+      <div class="modal-sheet-handle" aria-hidden="true"><span class="modal-sheet-handle__pill"></span></div>
+      <div class="modal-header">
+        <h2 id="pet-modal-title">Get Your Free Pet!</h2>
+        <button class="close-modal" type="button" aria-label="Close">&times;</button>
+      </div>
       <p>To claim your free pet, follow these simple steps:</p>
       <ol>
         <li>Go to my <a href="https://www.tiktok.com/@yohd57" target="_blank" rel="noopener noreferrer">TikTok Profile</a>.</li>
@@ -332,32 +349,38 @@
 
   <div id="script-preview-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="preview-title" hidden>
     <div class="modal-content">
-      <button class="close-modal" type="button" aria-label="Close">&times;</button>
-      <h2 id="preview-title">Script Link</h2>
+      <div class="modal-sheet-handle" aria-hidden="true"><span class="modal-sheet-handle__pill"></span></div>
+      <div class="modal-header">
+        <h2 id="preview-title">Script Link</h2>
+        <button class="close-modal" type="button" aria-label="Close">&times;</button>
+      </div>
       <p id="script-preview-msg">Clipboard access was blocked — copy the code below manually.</p>
-      <pre id="script-link-display"></pre>
+      <pre id="script-link-display" tabindex="0"></pre>
       <div class="modal-actions">
         <button id="manual-copy-btn" class="btn copy-btn" type="button" data-label="Copy again">Copy again</button>
       </div>
-      <p class="modal-hint">If you are stuck at loading, try to use newest android or ios delta executor or relaunch roblox if you are using it already</p>
+      <p class="modal-hint">If you are stuck at loading, try to use newest Android or iOS Delta executor or relaunch Roblox if you are using it already.</p>
     </div>
   </div>
 
   <div id="executor-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="executor-modal-title" hidden>
     <div class="modal-content" id="executors">
-      <button class="close-modal" type="button" aria-label="Close">&times;</button>
-      <h2 id="executor-modal-title">Supported Executors</h2>
+      <div class="modal-sheet-handle" aria-hidden="true"><span class="modal-sheet-handle__pill"></span></div>
+      <div class="modal-header">
+        <h2 id="executor-modal-title">Supported Executors</h2>
+        <button class="close-modal" type="button" aria-label="Close">&times;</button>
+      </div>
       <p>SOME of the supported executors that those scripts should work on. Try them all:</p>
       <ul class="executor-list">
-        <li><a href="https://deltaexploits.gg/" target="_blank" rel="noopener noreferrer">Delta:</a> Android, IOS, Free</li>
-        <li><a href="https://spdmteam.com/index" target="_blank" rel="noopener noreferrer">Arceus:</a> Android, IOS, Free</li>
-        <li><a href="https://codex.lol/" target="_blank" rel="noopener noreferrer">Codex:</a> Android: Free</li>
+        <li><a href="https://deltaexploits.gg/" target="_blank" rel="noopener noreferrer">Delta:</a> Android, iOS, Free</li>
+        <li><a href="https://spdmteam.com/index" target="_blank" rel="noopener noreferrer">Arceus:</a> Android, iOS, Free</li>
+        <li><a href="https://codex.lol/" target="_blank" rel="noopener noreferrer">Codex:</a> Android, Free</li>
         <li><a href="https://discord.gg/fluxus" target="_blank" rel="noopener noreferrer">Flux:</a> PC, Free</li>
         <li><a href="https://getwave.gg/" target="_blank" rel="noopener noreferrer">Wave:</a> PC, 20 dollars/month</li>
-        <li><a href="https://www.vegax.gg/" target="_blank" rel="noopener noreferrer">Vega:</a> ??</li>
+        <li><a href="https://www.vegax.gg/" target="_blank" rel="noopener noreferrer">Vega:</a> Android, Free</li>
         <li><a href="https://discord.gg/getswift" target="_blank" rel="noopener noreferrer">Swift:</a> PC, Free</li>
         <li>Cryptic: Android, Free</li>
-        <li>Trigon: ??</li>
+        <li>Trigon: Status varies</li>
         <li><a href="https://discord.gg/theargon" target="_blank" rel="noopener noreferrer">Argon:</a> PC, Free</li>
         <li><a href="https://macsploit.co/" target="_blank" rel="noopener noreferrer">Macsploit:</a> Mac, 10 dollars/life</li>
         <li><a href="https://evon.cc/" target="_blank" rel="noopener noreferrer">Evon:</a> Android, Free</li>
@@ -373,9 +396,12 @@
 
   <div id="changelog-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="changelog-title" hidden>
     <div class="modal-content">
-      <button class="close-modal" type="button" aria-label="Close">&times;</button>
-      <h2 id="changelog-title">Script Version History</h2>
-      <div class="version-history" id="version-history-content"></div>
+      <div class="modal-sheet-handle" aria-hidden="true"><span class="modal-sheet-handle__pill"></span></div>
+      <div class="modal-header">
+        <h2 id="changelog-title">Script Version History</h2>
+        <button class="close-modal" type="button" aria-label="Close">&times;</button>
+      </div>
+      <section class="version-history" id="version-history-content" tabindex="0" aria-label="Version history"></section>
     </div>
   </div>
 
@@ -386,17 +412,22 @@
 
   <!-- ============ AUTO PROMPTS ============ -->
   <div id="prompt-stack">
-    <div id="notification-prompt" class="auto-prompt" role="alert" hidden>
+    <section id="notification-prompt" class="auto-prompt" aria-label="Notifications prompt" hidden>
       <p><strong>Stay updated</strong><br>Get notified about new scripts and updates while you're on the site?</p>
-      <button class="accept-btn" type="button" data-action="enable-notifications">Enable</button>
-      <button class="dismiss-btn" type="button" data-action="dismiss">Maybe Later</button>
-    </div>
-    <div id="install-prompt" class="auto-prompt" role="alert" hidden>
+      <div class="auto-prompt__actions">
+        <button class="accept-btn" type="button" data-action="enable-notifications">Enable</button>
+        <button class="dismiss-btn" type="button" data-action="dismiss">Maybe Later</button>
+      </div>
+    </section>
+    <section id="install-prompt" class="auto-prompt" aria-label="Install app prompt" hidden>
       <p><strong>Install xlam HUB</strong><br>Add to your home screen for quick access?</p>
-      <button class="accept-btn" type="button" data-action="install-pwa">Install</button>
-      <button class="dismiss-btn" type="button" data-action="dismiss">Not Now</button>
-    </div>
+      <div class="auto-prompt__actions">
+        <button class="accept-btn" type="button" data-action="install-pwa">Install</button>
+        <button class="dismiss-btn" type="button" data-action="dismiss">Not Now</button>
+      </div>
+    </section>
   </div>
 
+  <p id="toast-status" class="visually-hidden" role="status" aria-live="polite"></p>
 </body>
 </html>

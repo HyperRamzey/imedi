@@ -27,7 +27,11 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - run: npm run lint:html
+      - run: npm run lint
       - run: npm run build
+      - name: Verify build stamp and version manifest
+        run: "! grep -q '__BUILD_ID__' dist/sw.js && test -f dist/version.json"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: dist

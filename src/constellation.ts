@@ -2,177 +2,510 @@
  * Starry night with living constellations.
  *
  * The field streams steadily across the screen: stars drift left with a small
- * per-star speed variance, fade in at the right edge, and are recycled as
- * fresh stars when they leave the left (or bottom) edge, so the pattern never
- * repeats and never empties. Any two stars closer than the link radius draw a
- * constellation line whose opacity follows proximity. Clicking (or tapping)
- * briefly cuts the links inside a burst radius and flashes a ring; the links
- * reconnect on their own. The click never displaces the stars, so nothing
- * bounces back home.
+ * per-star speed variance, fade in at the right edge, and are recycled when
+ * they leave the left or bottom edge. Copying a script dispatches
+ * `xlam:copy-pulse`, launching a dual-ring phosphor shockwave with link
+ * energize, star crest flash, and frame-rate-independent radial star impulse.
+ * Background clicks emit an ambient single-ring link cut.
  *
- * Physics is CPU-side either way (≤120 bodies — trivial). Rendering goes
- * WebGPU (instanced quads for stars + line list, one small vertex upload per
- * frame) with a Canvas2D fallback that works in every Android WebView and
- * iOS WKWebView. Honour prefers-reduced-motion with a static render, cap
- * mobile at 30fps, and pause when the tab is hidden.
+ * Physics is CPU-side (≤110 bodies). Desktop dynamically loads the WebGPU
+ * interleaved-VBO renderer (`constellation-webgpu.ts`) with Canvas2D fallback
+ * and adds K=3 pointer-magnetic bridges; mobile runs Canvas2D directly so it
+ * never downloads WebGPU code or WGSL shaders. Honours live
+ * prefers-reduced-motion, caps mobile at 30fps, and pauses completely on
+ * hidden tabs or open overlays.
  */
-import { tryInitWebGPU, recreateCanvas } from './gpu';
+import type {
+  ConstellationShooting,
+  ConstellationStar,
+  PointerState,
+  PulseMode,
+  PulseState,
+  WebGPUConstellationBackend,
+  WebGPUFrameState,
+} from './constellation-webgpu';
 import { log, logError } from './logger';
 
-interface Star {
-  x: number; y: number;    // current position (px, canvas space)
-  phase: number;           // twinkle phase
-  speed: number;           // twinkle speed
-  wander: number;          // wander phase offset
-  drift: number;           // per-star drift multiplier (parallax)
-  fade: number;            // 0-1 edge fade for recycling
-  size: number;
-  hue: number;             // 0 white, 1 teal, 2 magenta
-}
+export type { PulseMode };
 
-interface Shooting {
-  x: number; y: number; vx: number; vy: number; life: number;
+interface CopyPulseDetail {
+  x: number;
+  y: number;
+  source?: 'card' | 'modal' | 'manual';
 }
 
 const LINK_RADIUS = 105;        // px @ dpr 1, scaled by dpr at runtime
-// Stream leftward (with a slight downward slope) at roughly 37 CSS px/s.
 const DRIFT_X = -0.62;          // css px per 60 fps frame
 const DRIFT_Y = 0.16;
 const SPAWN_MARGIN = 16;        // css px past the edge before a star counts as gone
 const EDGE_FADE = 48;           // css px of fade-in/out at every edge
-const BLAST_RADIUS = 150;       // link-cut radius of the click burst
-const BREAK_FLASH_MS = 450;     // links stay cut this long, then reconnect
-// M4: cap the canvas backing store. A 4K dpr-2 desktop is an 8.3M-pixel
-// clearRect + arc pass every frame; ~4.2M keeps the field sharp and bounded.
-// Star sizes/radii are scale-relative, so only sampling resolution drops.
+const BLAST_RADIUS = 150;       // ambient tap link-cut radius (css px)
+const AMBIENT_PULSE_MS = 450;   // ambient single-ring duration
+const COPY_PULSE_MS = 720;      // primary copy shockwave duration
+const R2_DELAY_MS = 110;        // trailing harmonic ring delay
+const R2_DUR_MS = 610;          // trailing harmonic ring duration
+const R1_MAX_DESKTOP = 290;
+const R1_MAX_MOBILE = 230;
+const R2_MAX_DESKTOP = 215;
+const R2_MAX_MOBILE = 170;
+const IMPULSE_DRAG = 6.5;       // s^-1 exact exponential damping
+const PTR_LINK_RADIUS = 145;    // desktop K=3 pointer bridge radius (css px)
 const MAX_BACKING_PIXELS = 4_200_000;
+const DEFAULT_MAX_TEX_DIM = 8192;
 
-const COLORS: [number, number, number][] = [
-  [255, 255, 255],
+// Cartridge Index palette: soft paper, phosphor teal, cool ice
+const COLORS: readonly (readonly [number, number, number])[] = [
+  [242, 240, 231],
   [45, 226, 230],
-  [246, 1, 157],
+  [168, 224, 240],
 ];
 
+let activePulseTrigger: ((x: number, y: number, mode: PulseMode) => void) | null = null;
+
+/** Programmatically launch a constellation shockwave at viewport CSS coords (x, y). */
+export function triggerConstellationPulse(x: number, y: number, mode: PulseMode = 'copy'): void {
+  activePulseTrigger?.(x, y, mode);
+}
+
+function createHaloSprite(): HTMLCanvasElement | null {
+  const sprite = document.createElement('canvas');
+  sprite.width = 64;
+  sprite.height = 64;
+  const sctx = sprite.getContext('2d');
+  if (!sctx) return null;
+  const grad = sctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(45, 226, 230, 0.085)');
+  grad.addColorStop(0.5, 'rgba(45, 226, 230, 0.021)');
+  grad.addColorStop(1, 'rgba(45, 226, 230, 0)');
+  sctx.fillStyle = grad;
+  sctx.fillRect(0, 0, 64, 64);
+  return sprite;
+}
+
 export function startConstellation(canvas: HTMLCanvasElement): () => void {
-  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const coarse = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
-  // dpr 1 on mobile: a dpr-2 canvas on a 1080×2400 phone is a ~40 MB
-  // framebuffer; at dpr 1 the stars/lines still look fine over a dark bg.
+  const reducedMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const fine = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+  const coarse = !fine;
+  let reduced = reducedMql.matches;
+
   const count = coarse ? 40 : 110;
-  const frameBudget = coarse ? 33 : 16; // 30fps mobile, 60fps desktop
-  // Mutable: resize() lowers it on huge canvases to honour MAX_BACKING_PIXELS.
+  const targetInterval = coarse ? 1000 / 30 : 1000 / 60;
+  const paceThreshold = targetInterval - 2.5;
   let dpr = coarse ? 1 : Math.min(window.devicePixelRatio || 1, 2);
   let linkR = LINK_RADIUS * dpr;
   let linkR2 = linkR * linkR;
 
   log('Constellation', 'init — reduced: %s, coarse: %s, dpr: %s, stars: %d', reduced, coarse, dpr, count);
 
-  let stars: Star[] = [];
-  let shooting: Shooting | null = null;
+  let stars: ConstellationStar[] = [];
+  let shooting: ConstellationShooting | null = null;
   let nextShootAt = performance.now() + 6000 + Math.random() * 8000;
-  let blastAt = 0;                     // timestamp of last shockwave (for flash)
-  let blastX = 0, blastY = 0;
+
+  let pulseId = 0;
+  let pulseAt = 0;
+  let pulseMode: PulseMode = 'ambient';
+  let pulseX = 0;
+  let pulseY = 0;
+  let prevR1 = 0;
+
+  let ptrX = 0;
+  let ptrY = 0;
+  let ptrInside = false;
+  let ptrLastMove = 0;
+  let ptrPresence = 0;
+  const ptrNearIdx = new Int32Array([-1, -1, -1]);
+  const ptrNearProx = new Float32Array(3);
+
+  const pulseState: PulseState = {
+    active: false,
+    mode: 'ambient',
+    x: 0,
+    y: 0,
+    u1: 0,
+    r1: 0,
+    a1: 0,
+    r2: 0,
+    a2: 0,
+    r1MaxCss: BLAST_RADIUS,
+  };
+  const pointerState: PointerState = {
+    x: 0,
+    y: 0,
+    presence: 0,
+    nearIdx: ptrNearIdx,
+    nearProx: ptrNearProx,
+  };
+  const gpuFrameState: WebGPUFrameState = {
+    timeSec: 0,
+    dpr,
+    linkR2,
+    blastRadiusPx: BLAST_RADIUS * dpr,
+    stars,
+    shooting: null,
+    pulse: pulseState,
+    pointer: pointerState,
+    colors: COLORS,
+  };
+
   let raf = 0;
-  let running = true;
+  let running = false;
   let disposed = false;
+  let contextLost = false;
+  let overlayOpen = document.body.classList.contains('overlay-open');
   let last = 0;
   let prevStepT = 0;
   let renderReady = false;
   let gpuDead = false;
-  let gpuDevice: GPUDevice | null = null;
+  let gpuMaxTexDim = DEFAULT_MAX_TEX_DIM;
+  let gpuBackend: WebGPUConstellationBackend | null = null;
+  let recoverCanvasFn: ((c: HTMLCanvasElement) => HTMLCanvasElement) | null = null;
   let contextCanvas: HTMLCanvasElement | null = null;
 
-  function randomizeLook(s: Star): void {
+  type RenderFn = (t: number) => void;
+  let render: RenderFn = () => {};
+  let stopRender: (() => void) | null = null;
+
+  function randomizeLook(s: ConstellationStar): void {
     s.phase = Math.random() * Math.PI * 2;
     s.speed = 0.4 + Math.random() * 0.9;
     s.wander = Math.random() * Math.PI * 2;
     s.drift = 0.6 + Math.random() * 0.8;
     s.size = (Math.random() > 0.8 ? 2 : 1.4) * dpr;
     const roll = Math.random();
-    s.hue = roll > 0.85 ? 1 : roll > 0.72 ? 2 : 0;
+    if (roll > 0.84) {
+      s.hue = 1;
+    } else if (roll > 0.68) {
+      s.hue = 2;
+    } else {
+      s.hue = 0;
+    }
   }
 
-  /** Old stars leave the left (or bottom) edge; a brand-new star enters at
-   *  the right (or top) so the field keeps generating while it streams. */
-  function respawn(s: Star): void {
+  function respawn(s: ConstellationStar): void {
     s.x = canvas.width + Math.random() * SPAWN_MARGIN * dpr;
     s.y = Math.random() * canvas.height;
+    s.ivx = 0;
+    s.ivy = 0;
+    s.lastPulseId = 0;
     randomizeLook(s);
   }
 
   function seed(): void {
     stars = Array.from({ length: count }, () => {
-      const star: Star = {
+      const star: ConstellationStar = {
         x: Math.random() * canvas.width,
         y: Math.random() * canvas.height,
-        phase: 0, speed: 0, wander: 0, drift: 1, fade: 1,
-        size: 1.4 * dpr, hue: 0,
+        phase: 0,
+        speed: 0,
+        wander: 0,
+        drift: 1,
+        fade: 1,
+        size: 1.4 * dpr,
+        hue: 0,
+        ivx: 0,
+        ivy: 0,
+        lastPulseId: 0,
       };
       randomizeLook(star);
       return star;
     });
+    gpuFrameState.stars = stars;
   }
 
-  /** Soft fade at every edge so recycled stars never pop in or out. */
-  function edgeFade(s: Star): number {
+  function edgeFade(s: ConstellationStar): number {
     const m = SPAWN_MARGIN * dpr;
     const e = EDGE_FADE * dpr;
-    return Math.max(0, Math.min(
-      1,
-      (s.x + m) / e,
-      (canvas.width + m - s.x) / e,
-      (s.y + m) / e,
-      (canvas.height + m - s.y) / e,
-    ));
+    return Math.max(
+      0,
+      Math.min(
+        1,
+        (s.x + m) / e,
+        (canvas.width + m - s.x) / e,
+        (s.y + m) / e,
+        (canvas.height + m - s.y) / e,
+      ),
+    );
+  }
+
+  function updatePulseState(t: number): void {
+    if (pulseAt <= 0) {
+      pulseState.active = false;
+      return;
+    }
+    const elapsed = Math.max(0, t - pulseAt);
+    pulseState.mode = pulseMode;
+    pulseState.x = pulseX;
+    pulseState.y = pulseY;
+
+    if (pulseMode === 'copy') {
+      if (elapsed >= COPY_PULSE_MS) {
+        pulseAt = 0;
+        pulseState.active = false;
+        pulseState.r1 = 0;
+        pulseState.a1 = 0;
+        pulseState.r2 = 0;
+        pulseState.a2 = 0;
+        return;
+      }
+      const u1 = Math.min(1, elapsed / COPY_PULSE_MS);
+      const r1MaxCss = coarse ? R1_MAX_MOBILE : R1_MAX_DESKTOP;
+      const inv1 = 1 - u1;
+      pulseState.active = true;
+      pulseState.u1 = u1;
+      pulseState.r1MaxCss = r1MaxCss;
+      pulseState.r1 = (18 + (r1MaxCss - 18) * (1 - inv1 * inv1 * inv1)) * dpr;
+      pulseState.a1 = Math.pow(inv1, 1.35) * (coarse ? 0.72 : 0.62);
+      if (elapsed >= R2_DELAY_MS) {
+        const u2 = Math.min(1, (elapsed - R2_DELAY_MS) / R2_DUR_MS);
+        const r2MaxCss = coarse ? R2_MAX_MOBILE : R2_MAX_DESKTOP;
+        const inv2 = 1 - u2;
+        pulseState.r2 = (14 + (r2MaxCss - 14) * (1 - Math.pow(inv2, 2.6))) * dpr;
+        pulseState.a2 = Math.pow(inv2, 1.5) * (coarse ? 0.44 : 0.36);
+      } else {
+        pulseState.r2 = 0;
+        pulseState.a2 = 0;
+      }
+      return;
+    }
+
+    // Ambient single-ring link cut
+    if (elapsed >= AMBIENT_PULSE_MS) {
+      pulseAt = 0;
+      pulseState.active = false;
+      pulseState.r1 = 0;
+      pulseState.a1 = 0;
+      pulseState.r2 = 0;
+      pulseState.a2 = 0;
+      return;
+    }
+    const u1 = Math.min(1, elapsed / AMBIENT_PULSE_MS);
+    pulseState.active = true;
+    pulseState.u1 = u1;
+    pulseState.r1MaxCss = BLAST_RADIUS;
+    pulseState.r1 = BLAST_RADIUS * dpr * u1;
+    pulseState.a1 = (1 - u1) * 0.5;
+    pulseState.r2 = 0;
+    pulseState.a2 = 0;
+  }
+
+  function updatePointerNearest(): void {
+    ptrNearIdx[0] = -1;
+    ptrNearIdx[1] = -1;
+    ptrNearIdx[2] = -1;
+    ptrNearProx[0] = 0;
+    ptrNearProx[1] = 0;
+    ptrNearProx[2] = 0;
+    pointerState.x = ptrX;
+    pointerState.y = ptrY;
+    pointerState.presence = ptrPresence;
+
+    if (coarse || ptrPresence <= 0.002) return;
+
+    const ptrR = PTR_LINK_RADIUS * dpr;
+    const ptrR2 = ptrR * ptrR;
+    let i0 = -1;
+    let i1 = -1;
+    let i2 = -1;
+    let d0 = ptrR2;
+    let d1 = ptrR2;
+    let d2 = ptrR2;
+
+    for (let i = 0; i < stars.length; i++) {
+      const s = stars[i];
+      if (s.fade < 0.05) continue;
+      const dx = s.x - ptrX;
+      const dy = s.y - ptrY;
+      const dSq = dx * dx + dy * dy;
+      if (dSq >= d2) continue;
+      if (dSq < d0) {
+        d2 = d1;
+        i2 = i1;
+        d1 = d0;
+        i1 = i0;
+        d0 = dSq;
+        i0 = i;
+      } else if (dSq < d1) {
+        d2 = d1;
+        i2 = i1;
+        d1 = dSq;
+        i1 = i;
+      } else {
+        d2 = dSq;
+        i2 = i;
+      }
+    }
+
+    ptrNearIdx[0] = i0;
+    ptrNearIdx[1] = i1;
+    ptrNearIdx[2] = i2;
+    if (i0 >= 0) ptrNearProx[0] = Math.max(0, 1 - Math.sqrt(d0) / ptrR);
+    if (i1 >= 0) ptrNearProx[1] = Math.max(0, 1 - Math.sqrt(d1) / ptrR);
+    if (i2 >= 0) ptrNearProx[2] = Math.max(0, 1 - Math.sqrt(d2) / ptrR);
+  }
+
+  function renderStaticFrame(): void {
+    if (!renderReady || contextLost || disposed) return;
+    const now = performance.now();
+    prevStepT = 0;
+    step(now);
+    render(now);
+  }
+
+  function pauseLoop(): void {
+    running = false;
+    prevStepT = 0;
+    last = 0;
+    cancelAnimationFrame(raf);
+  }
+
+  function maybeStartLoop(): void {
+    if (running || disposed || !renderReady || reduced || document.hidden || contextLost || overlayOpen) {
+      return;
+    }
+    prevStepT = 0;
+    last = 0;
+    nextShootAt = Math.max(nextShootAt, performance.now() + 2500);
+    running = true;
+    raf = requestAnimationFrame(frame);
   }
 
   function resize(): void {
     const rawW = Math.max(1, window.innerWidth);
     const rawH = Math.max(1, window.innerHeight);
     let scale = coarse ? 1 : Math.min(window.devicePixelRatio || 1, 2);
-    // M4: cap the backing store. Everything drawn is expressed in scale units,
-    // so the CSS upscale keeps the apparent star/link sizes identical.
+    const maxTexDim = gpuMaxTexDim;
+
     const pixels = rawW * rawH * scale * scale;
     if (pixels > MAX_BACKING_PIXELS) scale *= Math.sqrt(MAX_BACKING_PIXELS / pixels);
-    const w = Math.max(1, Math.floor(rawW * scale));
-    const h = Math.max(1, Math.floor(rawH * scale));
-    // Mobile browsers fire resize when the address bar slides in/out while
-    // scrolling — width is unchanged and height shifts by <~120px. Reseeding
-    // there makes every star visibly jump mid-scroll; skip it.
-    if (canvas.width === w && Math.abs(canvas.height - h) < 120 * scale && canvas.height > 0) {
+    if (rawW * scale > maxTexDim) scale = Math.min(scale, maxTexDim / rawW);
+    if (rawH * scale > maxTexDim) scale = Math.min(scale, maxTexDim / rawH);
+
+    const w = Math.max(1, Math.min(maxTexDim, Math.floor(rawW * scale)));
+    const h = Math.max(1, Math.min(maxTexDim, Math.floor(rawH * scale)));
+
+    if (
+      coarse &&
+      stars.length > 0 &&
+      canvas.width === w &&
+      Math.abs(canvas.height - h) < 120 * scale &&
+      canvas.height > 0
+    ) {
       return;
     }
+
+    const prevW = canvas.width;
+    const prevH = canvas.height;
+    const prevDpr = dpr;
+
     dpr = scale;
     linkR = LINK_RADIUS * dpr;
     linkR2 = linkR * linkR;
     canvas.width = w;
     canvas.height = h;
-    seed();
-    // M3: the reduced-motion path draws one static frame. Resizing clears the
-    // backing store, so redraw it or the whole field goes blank.
-    if (reduced && renderReady) {
-      const now = performance.now();
-      step(now);
-      render(now);
+
+    if (stars.length === 0) {
+      seed();
+    } else if (!coarse && prevW > 0 && prevH > 0) {
+      // Proportionally rescale existing desktop stars so window resize never teleports the field.
+      const sx = w / prevW;
+      const sy = h / prevH;
+      const dprRatio = prevDpr > 0 ? dpr / prevDpr : 1;
+      for (const s of stars) {
+        s.x *= sx;
+        s.y *= sy;
+        s.size *= dprRatio;
+        s.ivx *= dprRatio;
+        s.ivy *= dprRatio;
+        s.fade = edgeFade(s);
+      }
+      if (pulseAt > 0) {
+        pulseX *= sx;
+        pulseY *= sy;
+        prevR1 *= dprRatio;
+      }
+      if (shooting) {
+        shooting.x *= sx;
+        shooting.y *= sy;
+        shooting.vx *= dprRatio;
+        shooting.vy *= dprRatio;
+      }
+      ptrX *= sx;
+      ptrY *= sy;
+    } else {
+      seed();
+    }
+
+    if (reduced && renderReady && !contextLost) {
+      renderStaticFrame();
     }
   }
 
-  /** Cut the links around the tap: no force on the stars, so nothing springs
-   *  back. The links reconnect by themselves once the flash expires. */
-  function shockwave(cx: number, cy: number): void {
-    blastAt = performance.now();
-    blastX = cx * dpr;
-    blastY = cy * dpr;
+  function triggerPulse(cx: number, cy: number, mode: PulseMode = 'copy'): void {
+    if (disposed || !renderReady || reduced || overlayOpen || document.hidden || contextLost) return;
+    pulseId++;
+    pulseAt = performance.now();
+    pulseMode = mode;
+    pulseX = cx * dpr;
+    pulseY = cy * dpr;
+    prevR1 = 0;
   }
 
   function step(t: number): void {
     const time = t / 1000;
-    // Frame-rate independent drift: same speed at 30 and 60 fps.
-    const dt = prevStepT ? Math.min(50, t - prevStepT) : 16.667;
+    const dt = prevStepT ? Math.min(50, Math.max(0, t - prevStepT)) : 16.667;
     prevStepT = t;
+    const dtSec = dt / 1000;
     const k = dt / 16.667;
     const m = SPAWN_MARGIN * dpr;
+
+    updatePulseState(t);
+
+    if (!coarse) {
+      if (overlayOpen || reduced) {
+        ptrPresence = 0;
+      } else if (ptrInside && t - ptrLastMove < 3500) {
+        ptrPresence += (1 - ptrPresence) * (1 - Math.exp(-10 * dtSec));
+        if (ptrPresence > 0.999) ptrPresence = 1;
+      } else if (ptrPresence > 0) {
+        ptrPresence *= Math.exp(-4.5 * dtSec);
+        if (ptrPresence < 0.002) ptrPresence = 0;
+      }
+    }
+
+    const decay = Math.exp(-IMPULSE_DRAG * dtSec);
+    const invDragScale = (1 - decay) / IMPULSE_DRAG;
+    const pulseActive = pulseState.active;
+    const prevR1Sq = prevR1 * prevR1;
+    const r1Sq = pulseState.r1 * pulseState.r1;
+    const r1MaxPx = pulseState.r1MaxCss * dpr;
+    const kickBase = (pulseState.mode === 'copy' ? 78 : 36) * dpr;
+
     for (const s of stars) {
+      if (pulseActive && s.lastPulseId !== pulseId) {
+        const dx = s.x - pulseX;
+        const dy = s.y - pulseY;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > 0.25 && d2 > prevR1Sq && d2 <= r1Sq) {
+          const d = Math.sqrt(d2);
+          const strength = Math.pow(Math.max(0, 1 - d / r1MaxPx), 0.85);
+          const kick = kickBase * strength;
+          s.ivx += (dx / d) * kick;
+          s.ivy += (dy / d) * kick;
+          s.lastPulseId = pulseId;
+        }
+      }
+
+      if (s.ivx !== 0 || s.ivy !== 0) {
+        s.x += s.ivx * invDragScale;
+        s.y += s.ivy * invDragScale;
+        s.ivx *= decay;
+        s.ivy *= decay;
+        if (Math.abs(s.ivx) < 0.05 && Math.abs(s.ivy) < 0.05) {
+          s.ivx = 0;
+          s.ivy = 0;
+        }
+      }
+
       const wx = Math.cos(time * 0.55 + s.wander) * 0.12;
       const wy = Math.sin(time * 0.42 + s.wander * 1.7) * 0.05;
       s.x += (DRIFT_X * s.drift + wx) * dpr * k;
@@ -181,18 +514,22 @@ export function startConstellation(canvas: HTMLCanvasElement): () => void {
       if (s.x < -m) {
         respawn(s);
       } else if (s.y > canvas.height + m) {
-        // Sink out of the bottom, re-enter from the top as a new star.
         s.y = -m;
         s.x = Math.random() * canvas.width;
+        s.ivx = 0;
+        s.ivy = 0;
+        s.lastPulseId = 0;
         randomizeLook(s);
       }
       s.fade = edgeFade(s);
     }
-    // occasional shooting star
+
+    prevR1 = pulseActive ? pulseState.r1 : 0;
+
     if (!shooting && t > nextShootAt) {
       const fromLeft = Math.random() > 0.5;
       shooting = {
-        x: fromLeft ? -20 : canvas.width + 20,
+        x: fromLeft ? -20 * dpr : canvas.width + 20 * dpr,
         y: Math.random() * canvas.height * 0.5,
         vx: (fromLeft ? 1 : -1) * (14 + Math.random() * 8) * dpr,
         vy: (2.5 + Math.random() * 2) * dpr,
@@ -201,88 +538,127 @@ export function startConstellation(canvas: HTMLCanvasElement): () => void {
       nextShootAt = t + 4500 + Math.random() * 7000;
     }
     if (shooting) {
-      shooting.x += shooting.vx;
-      shooting.y += shooting.vy;
-      shooting.life -= 0.012;
-      if (shooting.life <= 0 || shooting.x < -60 || shooting.x > canvas.width + 60) shooting = null;
+      shooting.x += shooting.vx * k;
+      shooting.y += shooting.vy * k;
+      shooting.life -= 0.012 * k;
+      const tailMargin = 160 * dpr;
+      if (
+        shooting.life <= 0 ||
+        shooting.x < -tailMargin ||
+        shooting.x > canvas.width + tailMargin ||
+        shooting.y > canvas.height + tailMargin
+      ) {
+        shooting = null;
+      }
     }
+
+    updatePointerNearest();
   }
 
   // ------------------------------------------------------------------------
-  // Render backends. Both consume the same star/link state each frame.
+  // Canvas2D context-loss lifecycle
   // ------------------------------------------------------------------------
-  type RenderFn = (t: number) => void;
-  let render: RenderFn = () => {}; // replaced by initWebGPU or initCanvas2D
-  let stopRender: (() => void) | null = null;
+  function onContextLost(e: Event): void {
+    e.preventDefault();
+    log('Constellation', 'Canvas2D context lost');
+    contextLost = true;
+    pauseLoop();
+  }
 
-  /**
-   * M1: a lost Canvas2D context is fatal unless handled. preventDefault()
-   * allows restoration; the canvas is transparent over the body gradient, so
-   * alpha stays on. desynchronized is a free Chrome/Edge low-latency hint.
-   */
+  function onContextRestored(): void {
+    log('Constellation', 'Canvas2D context restored');
+    contextLost = false;
+    if (disposed) return;
+    if (!initCanvas2D()) {
+      render = () => {};
+      renderReady = false;
+      return;
+    }
+    resize();
+    if (reduced) {
+      renderStaticFrame();
+      return;
+    }
+    maybeStartLoop();
+  }
+
+  function detachContextListeners(): void {
+    if (!contextCanvas) return;
+    contextCanvas.removeEventListener('contextlost', onContextLost);
+    contextCanvas.removeEventListener('contextrestored', onContextRestored);
+    contextCanvas = null;
+  }
+
   function attachContextListeners(): void {
     if (contextCanvas === canvas) return;
+    detachContextListeners();
     contextCanvas = canvas;
-    canvas.addEventListener('contextlost', (e) => {
-      e.preventDefault();
-      log('Constellation', 'Canvas2D context lost');
-      running = false;
-      cancelAnimationFrame(raf);
-    });
-    canvas.addEventListener('contextrestored', () => {
-      log('Constellation', 'Canvas2D context restored');
-      if (disposed) return;
-      if (!initCanvas2D()) {
-        render = () => {};
-        return;
-      }
-      // The restored bitmap is blank; redraw (reseed only if size changed).
-      resize();
-      if (reduced) {
-        const now = performance.now();
-        step(now);
-        render(now);
-        return;
-      }
-      running = true;
-      last = 0;
-      raf = requestAnimationFrame(frame);
-    });
+    canvas.addEventListener('contextlost', onContextLost);
+    canvas.addEventListener('contextrestored', onContextRestored);
   }
 
-  /** Canvas2D backend — the universal fallback. */
+  // ------------------------------------------------------------------------
+  // Canvas2D backend
+  // ------------------------------------------------------------------------
   function initCanvas2D(): boolean {
-    log('Constellation', 'attempting Canvas2D fallback...');
-    const ctx = canvas.getContext('2d', { alpha: true, desynchronized: true });
+    log('Constellation', 'attempting Canvas2D path...');
+    const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) {
       logError('Constellation', 'Canvas2D getContext failed');
       return false;
     }
     attachContextListeners();
     log('Constellation', 'Canvas2D path active');
-    // Pre-bucketed link styles: one stroke() per alpha bucket per frame
-    // instead of one beginPath/stroke + rgba-string allocation per link.
-    // Segment coords are binned into reusable arrays in a single O(n²) pass.
-    const LINK_BUCKETS = 8;
-    const linkStyles = Array.from({ length: LINK_BUCKETS }, (_, i) =>
-      `rgba(45, 226, 230, ${(((i + 0.5) / LINK_BUCKETS) * 0.32).toFixed(3)})`);
-    const maxPairs = (count * (count - 1)) / 2;
-    const bucketSegs = Array.from({ length: LINK_BUCKETS }, () => new Float32Array(maxPairs * 4));
-    const bucketLen = new Int32Array(LINK_BUCKETS);
-    // Twinkle alpha buckets per hue for star fills (hue-major index).
-    const TW_BUCKETS = 10;
-    const starStyles = COLORS.map(([r, g, b]) =>
-      Array.from({ length: TW_BUCKETS }, (_, i) =>
-        `rgba(${r}, ${g}, ${b}, ${((i + 0.5) / TW_BUCKETS).toFixed(3)})`));
+
+    // 8 standard phosphor-teal buckets + 2 pre-allocated bright-cyan wave-front buckets
+    const BASE_LINK_BUCKETS = 8;
+    const TOTAL_LINK_BUCKETS = BASE_LINK_BUCKETS + 2;
+    const linkStyles = [
+      ...Array.from({ length: BASE_LINK_BUCKETS }, (_, i) =>
+        `rgba(45, 226, 230, ${(((i + 0.5) / BASE_LINK_BUCKETS) * 0.32).toFixed(3)})`,
+      ),
+      'rgba(123, 243, 246, 0.520)',
+      'rgba(123, 243, 246, 0.780)',
+    ];
+    const maxPairs = (count * (count - 1)) / 2 + 3;
+    const segCoords = new Float32Array(maxPairs * 4);
+    const segBucket = new Uint8Array(maxPairs);
+    const bucketCounts = new Int32Array(TOTAL_LINK_BUCKETS);
+
+    // 3 hues x 6 alpha buckets + 1 crest-flash bucket = 19 total fill() slots (<= 20)
+    const TW_BUCKETS = 6;
+    const CREST_SLOT = COLORS.length * TW_BUCKETS;
+    const TOTAL_STAR_SLOTS = CREST_SLOT + 1;
+    const starStyles: string[] = [];
+    for (const [r, g, b] of COLORS) {
+      for (let i = 0; i < TW_BUCKETS; i++) {
+        starStyles.push(`rgba(${r}, ${g}, ${b}, ${((i + 0.5) / TW_BUCKETS).toFixed(3)})`);
+      }
+    }
+    starStyles.push('rgba(123, 243, 246, 0.950)');
+
+    const starDrawX = new Float32Array(count);
+    const starDrawY = new Float32Array(count);
+    const starDrawR = new Float32Array(count);
+    const starDrawSlot = new Uint8Array(count);
+    const starSlotCounts = new Int32Array(TOTAL_STAR_SLOTS);
+
+    const haloSprite = coarse ? null : createHaloSprite();
+
     render = (t) => {
       const time = t / 1000;
-      const flash = Math.max(0, 1 - (t - blastAt) / BREAK_FLASH_MS);
+      const ambientCut = pulseState.active && pulseState.mode === 'ambient';
+      const copyPulse = pulseState.active && pulseState.mode === 'copy';
       const burstR = BLAST_RADIUS * dpr;
       const burstR2 = burstR * burstR;
+      const linkBand = 48 * dpr;
+      const starBand = 34 * dpr;
+
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      // links — single pair pass bins segments, then one stroke per bucket
-      bucketLen.fill(0);
+      // Links — flat segment buffer + pre-allocated style buckets (zero per-frame strings)
+      let segCount = 0;
+      bucketCounts.fill(0);
       for (let i = 0; i < stars.length; i++) {
         const a = stars[i];
         for (let j = i + 1; j < stars.length; j++) {
@@ -291,68 +667,193 @@ export function startConstellation(canvas: HTMLCanvasElement): () => void {
           const dy = a.y - b.y;
           const d2 = dx * dx + dy * dy;
           if (d2 > linkR2) continue;
-          // A tap cuts the links around the burst; they reconnect after the flash.
-          if (flash > 0) {
-            const adx = a.x - blastX;
-            const ady = a.y - blastY;
-            const bdx = b.x - blastX;
-            const bdy = b.y - blastY;
+          if (ambientCut) {
+            const adx = a.x - pulseX;
+            const ady = a.y - pulseY;
+            const bdx = b.x - pulseX;
+            const bdy = b.y - pulseY;
             if (adx * adx + ady * ady < burstR2 || bdx * bdx + bdy * bdy < burstR2) continue;
           }
           const strength = (1 - d2 / linkR2) * Math.min(a.fade, b.fade);
           if (strength <= 0.001) continue;
-          const k = Math.min(LINK_BUCKETS - 1, Math.floor(strength * LINK_BUCKETS));
-          const seg = bucketSegs[k];
-          const o = bucketLen[k] * 4;
-          seg[o] = a.x; seg[o + 1] = a.y; seg[o + 2] = b.x; seg[o + 3] = b.y;
-          bucketLen[k]++;
+
+          let bucket = Math.min(BASE_LINK_BUCKETS - 1, Math.floor(strength * BASE_LINK_BUCKETS));
+          if (copyPulse) {
+            const mx = (a.x + b.x) * 0.5;
+            const my = (a.y + b.y) * 0.5;
+            const dm = Math.hypot(mx - pulseX, my - pulseY);
+            const dist = Math.abs(dm - pulseState.r1);
+            if (dist < linkBand) {
+              const boost = (1 - dist / linkBand) * (1 - pulseState.u1);
+              if (boost > 0.65) {
+                bucket = BASE_LINK_BUCKETS + 1;
+              } else if (boost > 0.35) {
+                bucket = BASE_LINK_BUCKETS;
+              } else {
+                bucket = Math.min(
+                  BASE_LINK_BUCKETS - 1,
+                  Math.floor((strength + boost * 0.45) * BASE_LINK_BUCKETS),
+                );
+              }
+            }
+          }
+
+          const o = segCount * 4;
+          segCoords[o] = a.x;
+          segCoords[o + 1] = a.y;
+          segCoords[o + 2] = b.x;
+          segCoords[o + 3] = b.y;
+          segBucket[segCount] = bucket;
+          segCount++;
+          bucketCounts[bucket]++;
         }
       }
+
+      // Desktop K=3 pointer-magnetic bridge lines routed into existing link buckets
+      const i0 = ptrNearIdx[0];
+      const i1 = ptrNearIdx[1];
+      const i2 = ptrNearIdx[2];
+      const p0 = ptrNearProx[0];
+      const p1 = ptrNearProx[1];
+      const p2 = ptrNearProx[2];
+      if (!coarse && ptrPresence > 0.002) {
+        for (let k = 0; k < 3; k++) {
+          const idx = ptrNearIdx[k];
+          if (idx < 0 || idx >= stars.length) continue;
+          const s = stars[idx];
+          const prox = ptrNearProx[k];
+          const alpha = Math.pow(prox, 1.6) * 0.28 * ptrPresence * s.fade;
+          if (alpha <= 0.001) continue;
+          const bucket = Math.min(BASE_LINK_BUCKETS - 1, Math.floor((alpha / 0.32) * BASE_LINK_BUCKETS));
+          const o = segCount * 4;
+          segCoords[o] = ptrX;
+          segCoords[o + 1] = ptrY;
+          segCoords[o + 2] = s.x;
+          segCoords[o + 3] = s.y;
+          segBucket[segCount] = bucket;
+          segCount++;
+          bucketCounts[bucket]++;
+        }
+      }
+
       ctx.lineWidth = 1 * dpr;
-      for (let k = 0; k < LINK_BUCKETS; k++) {
-        const m = bucketLen[k];
-        if (!m) continue;
-        const seg = bucketSegs[k];
+      for (let k = 0; k < TOTAL_LINK_BUCKETS; k++) {
+        if (!bucketCounts[k]) continue;
         ctx.strokeStyle = linkStyles[k];
         ctx.beginPath();
-        for (let i = 0; i < m; i++) {
+        for (let i = 0; i < segCount; i++) {
+          if (segBucket[i] !== k) continue;
           const o = i * 4;
-          ctx.moveTo(seg[o], seg[o + 1]);
-          ctx.lineTo(seg[o + 2], seg[o + 3]);
+          ctx.moveTo(segCoords[o], segCoords[o + 1]);
+          ctx.lineTo(segCoords[o + 2], segCoords[o + 3]);
         }
         ctx.stroke();
       }
 
-      // blast flash ring
-      if (flash > 0) {
-        const age = (t - blastAt) / BREAK_FLASH_MS;
-        ctx.strokeStyle = `rgba(246, 1, 157, ${(flash * 0.5).toFixed(3)})`;
-        ctx.lineWidth = 2 * dpr;
-        ctx.beginPath();
-        ctx.arc(blastX, blastY, BLAST_RADIUS * dpr * age, 0, Math.PI * 2);
-        ctx.stroke();
+      // Desktop pointer halo sprite (pre-rendered 64x64 offscreen canvas, integer coords)
+      if (haloSprite && ptrPresence > 0.002) {
+        const hr = 34 * dpr;
+        const size = Math.floor(hr * 2);
+        ctx.globalAlpha = ptrPresence;
+        ctx.drawImage(haloSprite, Math.floor(ptrX - hr), Math.floor(ptrY - hr), size, size);
+        ctx.globalAlpha = 1;
+      }
+
+      // Dual/primary shockwave rings (clamped >= 0 radii prevent IndexSizeError)
+      if (pulseState.active) {
+        const r1 = Math.max(0, pulseState.r1);
+        if (r1 > 0 && pulseState.a1 > 0.001) {
+          ctx.strokeStyle = copyPulse && pulseState.u1 < 0.25 ? '#7bf3f6' : '#2de2e6';
+          ctx.globalAlpha = pulseState.a1;
+          ctx.lineWidth = (copyPulse ? 2.4 : 2) * dpr;
+          ctx.beginPath();
+          ctx.arc(pulseX, pulseY, r1, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        const r2 = Math.max(0, pulseState.r2);
+        if (copyPulse && r2 > 0 && pulseState.a2 > 0.001) {
+          ctx.strokeStyle = '#a8e0f0';
+          ctx.globalAlpha = pulseState.a2;
+          ctx.lineWidth = 1.5 * dpr;
+          ctx.beginPath();
+          ctx.arc(pulseX, pulseY, r2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
         ctx.lineWidth = 1 * dpr;
       }
 
-      // stars — bucketed fillStyle, no per-star string allocation
-      for (const s of stars) {
-        const tw = (0.35 + 0.65 * (0.5 + 0.5 * Math.sin(s.phase + time * s.speed))) * s.fade;
+      // Batched stars by (hue, alphaBucket) — <= 19 fill() calls instead of 110
+      let starDrawCount = 0;
+      starSlotCounts.fill(0);
+      for (let i = 0; i < stars.length; i++) {
+        const s = stars[i];
+        let tw = (0.35 + 0.65 * (0.5 + 0.5 * Math.sin(s.phase + time * s.speed))) * s.fade;
         if (tw < 0.02) continue;
+
+        let sizeScale = 1;
+        if (!coarse && ptrPresence > 0.002) {
+          let ptrProx = 0;
+          if (i === i0) {
+            ptrProx = p0;
+          } else if (i === i1) {
+            ptrProx = p1;
+          } else if (i === i2) {
+            ptrProx = p2;
+          }
+          if (ptrProx > 0) {
+            tw = Math.min(1, tw + 0.15 * ptrProx * ptrPresence);
+            sizeScale *= 1 + 0.18 * ptrProx * ptrPresence;
+          }
+        }
+
+        let crestFlash = false;
+        if (copyPulse) {
+          const d = Math.hypot(s.x - pulseX, s.y - pulseY);
+          const dist = Math.abs(d - pulseState.r1);
+          if (dist < starBand) {
+            const starBoost = (1 - dist / starBand) * (1 - pulseState.u1);
+            sizeScale *= 1 + 0.35 * starBoost;
+            tw = Math.min(1, tw + (1 - tw) * 0.85 * starBoost);
+            crestFlash = starBoost > 0.55;
+          }
+        }
+
         const bucket = Math.min(TW_BUCKETS - 1, Math.floor(tw * TW_BUCKETS));
+        const slot = crestFlash ? CREST_SLOT : s.hue * TW_BUCKETS + bucket;
+        starDrawX[starDrawCount] = s.x;
+        starDrawY[starDrawCount] = s.y;
+        starDrawR[starDrawCount] = Math.max(0, s.size * (0.8 + tw * 0.4) * sizeScale);
+        starDrawSlot[starDrawCount] = slot;
+        starDrawCount++;
+        starSlotCounts[slot]++;
+      }
+
+      for (let slot = 0; slot < TOTAL_STAR_SLOTS; slot++) {
+        if (!starSlotCounts[slot]) continue;
+        ctx.fillStyle = starStyles[slot];
         ctx.beginPath();
-        ctx.arc(s.x, s.y, s.size * (0.8 + tw * 0.4), 0, Math.PI * 2);
-        ctx.fillStyle = starStyles[s.hue][bucket];
+        for (let i = 0; i < starDrawCount; i++) {
+          if (starDrawSlot[i] !== slot) continue;
+          const sx = starDrawX[i];
+          const sy = starDrawY[i];
+          const sr = Math.max(0, starDrawR[i]);
+          ctx.moveTo(sx + sr, sy);
+          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        }
         ctx.fill();
       }
 
-      // shooting star
+      // Shooting star
       if (shooting) {
         const grad = ctx.createLinearGradient(
-          shooting.x, shooting.y,
-          shooting.x - shooting.vx * 6, shooting.y - shooting.vy * 6,
+          shooting.x,
+          shooting.y,
+          shooting.x - shooting.vx * 6,
+          shooting.y - shooting.vy * 6,
         );
-        grad.addColorStop(0, `rgba(255, 255, 255, ${(shooting.life * 0.9).toFixed(3)})`);
-        grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        grad.addColorStop(0, `rgba(242, 240, 231, ${(shooting.life * 0.9).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(242, 240, 231, 0)');
         ctx.strokeStyle = grad;
         ctx.lineWidth = 1.6 * dpr;
         ctx.beginPath();
@@ -366,361 +867,239 @@ export function startConstellation(canvas: HTMLCanvasElement): () => void {
     return true;
   }
 
-  /** WebGPU backend — lines + point-quads from one dynamic vertex buffer. */
-  async function initWebGPU(): Promise<boolean> {
-    log('Constellation', 'attempting WebGPU init...');
-    const gpuCtx = await tryInitWebGPU(canvas);
-    if (!gpuCtx || disposed) {
-      log('Constellation', 'WebGPU init failed or disposed');
-      return false;
-    }
-    log('Constellation', 'WebGPU path active (format: %s)', gpuCtx.format);
-    const { device, context, format } = gpuCtx;
-    gpuDevice = device;
-
-    // M2: WGSL/pipeline errors surface asynchronously and would otherwise
-    // leave a blank canvas. Capture them and let the caller fall back.
-    device.pushErrorScope('validation');
-    const shader = device.createShaderModule({
-      code: /* wgsl */ `
-struct U { resolution: vec2f, _pad: vec2f };
-@group(0) @binding(0) var<uniform> u: U;
-
-struct VOut {
-  @builtin(position) pos: vec4f,
-  @location(0) color: vec4f,
-  @location(1) local: vec2f,
-  @location(2) shape: f32,
-};
-
-// vertex layout: x, y, r, g, b, a, localx, localy, shape
-@vertex
-fn vs_main(
-  @location(0) pos: vec2f,
-  @location(1) color: vec4f,
-  @location(2) local: vec2f,
-  @location(3) shape: f32,
-) -> VOut {
-  var o: VOut;
-  let clip = vec2f(pos.x / u.resolution.x * 2.0 - 1.0, 1.0 - pos.y / u.resolution.y * 2.0);
-  o.pos = vec4f(clip, 0.0, 1.0);
-  o.color = color;
-  o.local = local;
-  o.shape = shape;
-  return o;
-}
-
-@fragment
-fn fs_main(in: VOut) -> @location(0) vec4f {
-  var a = in.color.a;
-  if (in.shape > 0.5) {
-    // soft round point sprite
-    let d = length(in.local);
-    a = a * smoothstep(1.0, 0.55, d);
+  // ------------------------------------------------------------------------
+  // Desktop lazy WebGPU backend + fallback
+  // ------------------------------------------------------------------------
+  function disposeGpuBackend(): void {
+    gpuBackend?.dispose();
+    gpuBackend = null;
   }
-  return vec4f(in.color.rgb * a, a);
-}
-`,
-    });
 
-    const FLOATS = 9;
-    const maxLinks = (count * (count - 1)) / 2;
-    const maxVerts = maxLinks * 2 + count * 6 + 8; // links + star quads + shooting star line
-    const vbo = device.createBuffer({
-      size: maxVerts * FLOATS * 4,
-      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-    });
-    const ubo = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-
-    const vertexLayout: GPUVertexBufferLayout = {
-      arrayStride: FLOATS * 4,
-      attributes: [
-        { shaderLocation: 0, offset: 0, format: 'float32x2' },
-        { shaderLocation: 1, offset: 8, format: 'float32x4' },
-        { shaderLocation: 2, offset: 24, format: 'float32x2' },
-        { shaderLocation: 3, offset: 32, format: 'float32' },
-      ],
-    };
-    const blend: GPUBlendState = {
-      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-    };
-    const mkPipeline = (topology: GPUPrimitiveTopology): GPURenderPipeline =>
-      device.createRenderPipeline({
-        layout: 'auto',
-        vertex: { module: shader, entryPoint: 'vs_main', buffers: [vertexLayout] },
-        fragment: { module: shader, entryPoint: 'fs_main', targets: [{ format, blend }] },
-        primitive: { topology },
-      });
-    const linePipe = mkPipeline('line-list');
-    const triPipe = mkPipeline('triangle-list');
-    const lineBind = device.createBindGroup({
-      layout: linePipe.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: ubo } }],
-    });
-    const triBind = device.createBindGroup({
-      layout: triPipe.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer: ubo } }],
-    });
-
-    const validationError = await device.popErrorScope();
-    if (disposed || gpuDead) {
-      try { device.destroy(); } catch { /* already lost */ }
-      return false;
-    }
-    if (validationError) {
-      logError('Constellation', 'WebGPU pipeline validation failed: %s', validationError.message);
-      disposeGpuDevice();
-      return false;
-    }
-
-    const verts = new Float32Array(maxVerts * FLOATS);
-    const uniformArr = new Float32Array(4); // reused every frame
-    let n = 0;
-    const push = (
-      x: number, y: number, r: number, g: number, b: number, a: number,
-      lx: number, ly: number, shape: number,
-    ): void => {
-      const o = n * FLOATS;
-      verts[o] = x; verts[o + 1] = y;
-      verts[o + 2] = r; verts[o + 3] = g; verts[o + 4] = b; verts[o + 5] = a;
-      verts[o + 6] = lx; verts[o + 7] = ly; verts[o + 8] = shape;
-      n++;
-    };
-
-    const gpuRender: RenderFn = (t) => {
-      const time = t / 1000;
-      const flash = Math.max(0, 1 - (t - blastAt) / BREAK_FLASH_MS);
-      const burstR = BLAST_RADIUS * dpr;
-      const burstR2 = burstR * burstR;
-      n = 0;
-
-      // -- link lines --
-      for (let i = 0; i < stars.length; i++) {
-        const a = stars[i];
-        for (let j = i + 1; j < stars.length; j++) {
-          const b = stars[j];
-          const dx = a.x - b.x;
-          const dy = a.y - b.y;
-          const d2 = dx * dx + dy * dy;
-          if (d2 > linkR2) continue;
-          // A tap cuts the links around the burst; they reconnect after the flash.
-          if (flash > 0) {
-            const adx = a.x - blastX;
-            const ady = a.y - blastY;
-            const bdx = b.x - blastX;
-            const bdy = b.y - blastY;
-            if (adx * adx + ady * ady < burstR2 || bdx * bdx + bdy * bdy < burstR2) continue;
-          }
-          const alpha = (1 - d2 / linkR2) * Math.min(a.fade, b.fade) * 0.32;
-          if (alpha <= 0.001) continue;
-          push(a.x, a.y, 45 / 255, 226 / 255, 230 / 255, alpha, 0, 0, 0);
-          push(b.x, b.y, 45 / 255, 226 / 255, 230 / 255, alpha, 0, 0, 0);
-        }
-      }
-      // -- shooting star trail --
-      if (shooting) {
-        const al = shooting.life * 0.9;
-        push(shooting.x, shooting.y, 1, 1, 1, al, 0, 0, 0);
-        push(shooting.x - shooting.vx * 6, shooting.y - shooting.vy * 6, 1, 1, 1, 0, 0, 0, 0);
-      }
-      const lineVerts = n;
-
-      // -- star quads (2 triangles each) --
-      for (const s of stars) {
-        const tw = (0.35 + 0.65 * (0.5 + 0.5 * Math.sin(s.phase + time * s.speed))) * s.fade;
-        if (tw < 0.02) continue;
-        const [cr, cg, cb] = COLORS[s.hue];
-        const r = cr / 255, g = cg / 255, b = cb / 255;
-        const hs = s.size * (0.8 + tw * 0.4) * 1.6; // half-size incl. soft edge
-        const x0 = s.x - hs, x1 = s.x + hs, y0 = s.y - hs, y1 = s.y + hs;
-        push(x0, y0, r, g, b, tw, -1, -1, 1);
-        push(x1, y0, r, g, b, tw, 1, -1, 1);
-        push(x1, y1, r, g, b, tw, 1, 1, 1);
-        push(x0, y0, r, g, b, tw, -1, -1, 1);
-        push(x1, y1, r, g, b, tw, 1, 1, 1);
-        push(x0, y1, r, g, b, tw, -1, 1, 1);
-      }
-      // -- blast flash: reuse quad path as a magenta glow burst --
-      if (flash > 0) {
-        const age = (t - blastAt) / BREAK_FLASH_MS;
-        const hs = BLAST_RADIUS * dpr * age;
-        const al = flash * 0.28;
-        const x0 = blastX - hs, x1 = blastX + hs, y0 = blastY - hs, y1 = blastY + hs;
-        push(x0, y0, 246 / 255, 1 / 255, 157 / 255, al, -1, -1, 1);
-        push(x1, y0, 246 / 255, 1 / 255, 157 / 255, al, 1, -1, 1);
-        push(x1, y1, 246 / 255, 1 / 255, 157 / 255, al, 1, 1, 1);
-        push(x0, y0, 246 / 255, 1 / 255, 157 / 255, al, -1, -1, 1);
-        push(x1, y1, 246 / 255, 1 / 255, 157 / 255, al, 1, 1, 1);
-        push(x0, y1, 246 / 255, 1 / 255, 157 / 255, al, -1, 1, 1);
-      }
-      const triVerts = n - lineVerts;
-
-      device.queue.writeBuffer(vbo, 0, verts, 0, n * FLOATS);
-      uniformArr[0] = canvas.width;
-      uniformArr[1] = canvas.height;
-      device.queue.writeBuffer(ubo, 0, uniformArr);
-
-      const enc = device.createCommandEncoder();
-      const pass = enc.beginRenderPass({
-        colorAttachments: [
-          {
-            view: context.getCurrentTexture().createView(),
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-            loadOp: 'clear',
-            storeOp: 'store',
-          },
-        ],
-      });
-      pass.setVertexBuffer(0, vbo);
-      if (lineVerts > 0) {
-        pass.setPipeline(linePipe);
-        pass.setBindGroup(0, lineBind);
-        pass.draw(lineVerts);
-      }
-      if (triVerts > 0) {
-        pass.setPipeline(triPipe);
-        pass.setBindGroup(0, triBind);
-        pass.draw(triVerts, 1, lineVerts);
-      }
-      pass.end();
-      device.queue.submit([enc.finish()]);
-    };
-    // M1: after a device loss getCurrentTexture/queue throw. Catch once and
-    // fall back instead of letting the rAF loop repeat the exception forever.
-    render = (t) => {
-      if (gpuDead) return;
-      try {
-        gpuRender(t);
-      } catch (e) {
-        logError('Constellation', 'WebGPU render failed', e);
-        fallbackToCanvas2D('render exception');
-      }
-    };
-    gpuCtx.onLost = (reason) => {
-      logError('Constellation', 'WebGPU device lost: %s', reason);
-      fallbackToCanvas2D(reason || 'device lost');
-    };
-    stopRender = () => {
-      try { device.destroy(); } catch { /* already lost */ }
-    };
-    renderReady = true;
+  function recoverCanvasIfNeeded(): boolean {
+    if (!recoverCanvasFn) return false;
+    const next = recoverCanvasFn(canvas);
+    if (next === canvas) return false;
+    canvas = next;
     return true;
   }
 
-  /** Destroy the GPU device once, ignoring an already-lost one. */
-  function disposeGpuDevice(): void {
-    try { gpuDevice?.destroy(); } catch { /* already lost */ }
-    gpuDevice = null;
-  }
-
-  /**
-   * M1: swap the (lost) WebGPU canvas for a Canvas2D one and resume. Idempotent
-   * — safe from device.lost and from the per-frame render try/catch.
-   */
   function fallbackToCanvas2D(reason: string): void {
     if (gpuDead || disposed) return;
     gpuDead = true;
-    running = false;
-    cancelAnimationFrame(raf);
+    pauseLoop();
     logError('Constellation', 'falling back to Canvas2D (%s)', reason);
     renderReady = false;
-    disposeGpuDevice();
+    disposeGpuBackend();
     stopRender = null;
-    // A canvas that held a 'webgpu' context refuses getContext('2d').
-    canvas = recreateCanvas(canvas);
+    detachContextListeners();
+    recoverCanvasIfNeeded();
     resize();
     if (!initCanvas2D()) {
       render = () => {};
       return;
     }
     if (reduced) {
-      const now = performance.now();
-      step(now);
-      render(now);
+      renderStaticFrame();
       return;
     }
-    running = true;
-    last = 0;
-    raf = requestAnimationFrame(frame);
+    maybeStartLoop();
+  }
+
+  async function initDesktopWebGPU(): Promise<boolean> {
+    const mod = await import('./constellation-webgpu');
+    if (disposed || gpuDead) return false;
+    recoverCanvasFn = mod.recoverCanvasAfterWebGPU;
+
+    const backend = await mod.createConstellationWebGPU({
+      canvas,
+      count,
+      isDisposed: () => disposed || gpuDead,
+      onMaxDimClamp: (maxDim) => {
+        gpuMaxTexDim = maxDim;
+        resize();
+      },
+      onDeviceLost: (reason) => {
+        if (renderReady && !gpuDead) {
+          fallbackToCanvas2D(reason);
+        }
+      },
+    });
+
+    if (disposed || gpuDead || !backend) {
+      backend?.dispose();
+      return false;
+    }
+
+    gpuBackend = backend;
+    gpuMaxTexDim = backend.getMaxTextureDimension();
+    render = (t) => {
+      if (gpuDead || !gpuBackend) return;
+      gpuFrameState.timeSec = t / 1000;
+      gpuFrameState.dpr = dpr;
+      gpuFrameState.linkR2 = linkR2;
+      gpuFrameState.blastRadiusPx = BLAST_RADIUS * dpr;
+      gpuFrameState.stars = stars;
+      gpuFrameState.shooting = shooting;
+      try {
+        gpuBackend.render(gpuFrameState);
+      } catch (e) {
+        logError('Constellation', 'WebGPU render failed', e);
+        fallbackToCanvas2D('render exception');
+      }
+    };
+    stopRender = () => disposeGpuBackend();
+    renderReady = true;
+    return true;
   }
 
   // ------------------------------------------------------------------------
+  // Animation loop & listeners
+  // ------------------------------------------------------------------------
   function frame(t: number): void {
     if (!running || disposed) return;
+    if (document.hidden || contextLost || overlayOpen || reduced) {
+      pauseLoop();
+      return;
+    }
     raf = requestAnimationFrame(frame);
-    // H4: while a full-viewport overlay is open nothing behind it is visible;
-    // drawing would only feed the backdrop blur. Resume when the class clears.
-    if (document.body.classList.contains('overlay-open')) return;
-    if (t - last < frameBudget) return;
-    last = t;
+    if (last === 0) {
+      last = t;
+    } else {
+      if (t - last < paceThreshold) return;
+      last = Math.max(last + targetInterval, t - targetInterval);
+    }
     step(t);
-    render?.(t);
+    render(t);
   }
 
-  function onPointer(e: PointerEvent): void {
-    // ignore clicks on interactive elements — only ambient background taps
-    const target = e.target as HTMLElement;
-    if (target.closest('button, a, input, select, .modal-content, .script-card, nav')) return;
-    shockwave(e.clientX, e.clientY);
+  function onPointerDown(e: PointerEvent): void {
+    if (reduced || overlayOpen || disposed || !renderReady || document.hidden || contextLost) return;
+    if (!(e.target instanceof Element)) return;
+    if (e.target.closest('button, a, input, select, .modal-content, .script-card, nav')) return;
+    triggerPulse(e.clientX, e.clientY, 'ambient');
+  }
+
+  function onCopyPulse(e: Event): void {
+    if (!(e instanceof CustomEvent)) return;
+    const detail = e.detail as CopyPulseDetail | null | undefined;
+    if (!detail || !Number.isFinite(detail.x) || !Number.isFinite(detail.y)) return;
+    triggerPulse(detail.x, detail.y, 'copy');
+  }
+
+  function onPtrMove(e: PointerEvent): void {
+    if (e.pointerType === 'touch') return;
+    if (reduced || overlayOpen || disposed || document.hidden) return;
+    ptrX = e.clientX * dpr;
+    ptrY = e.clientY * dpr;
+    ptrInside = true;
+    ptrLastMove = performance.now();
+  }
+
+  function onPtrLeave(): void {
+    ptrInside = false;
   }
 
   function onVisibility(): void {
     if (document.hidden) {
-      running = false;
-      cancelAnimationFrame(raf);
-    } else if (!running && !reduced && !disposed) {
-      running = true;
-      last = 0;
-      raf = requestAnimationFrame(frame);
+      pauseLoop();
+    } else {
+      maybeStartLoop();
     }
   }
 
+  function onReducedChange(e: MediaQueryListEvent): void {
+    if (disposed) return;
+    reduced = e.matches;
+    if (reduced) {
+      ptrPresence = 0;
+      ptrInside = false;
+      pauseLoop();
+      renderStaticFrame();
+    } else {
+      maybeStartLoop();
+    }
+  }
+
+  const overlayObserver = new MutationObserver(() => {
+    const next = document.body.classList.contains('overlay-open');
+    if (next === overlayOpen) return;
+    overlayOpen = next;
+    if (overlayOpen) {
+      ptrPresence = 0;
+      ptrInside = false;
+      pauseLoop();
+    } else {
+      maybeStartLoop();
+    }
+  });
+  overlayObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+  activePulseTrigger = triggerPulse;
   resize();
   window.addEventListener('resize', resize, { passive: true });
+  window.addEventListener('xlam:copy-pulse', onCopyPulse);
+  document.addEventListener('pointerdown', onPointerDown, { passive: true });
+  document.addEventListener('visibilitychange', onVisibility);
+  reducedMql.addEventListener('change', onReducedChange);
 
-  void (async () => {
-    // Mobile: never touch WebGPU — adapter/device init allocates GPU memory
-    // and often fails into the fallback anyway. Canvas2D directly.
-    let ok = false;
-    try {
-      ok = coarse ? false : await initWebGPU();
-    } catch (e) {
-      // A driver/Dawn throw must not become an unhandled rejection or strand
-      // the background: drop the device and take the Canvas2D path.
-      logError('Constellation', 'WebGPU init threw', e);
-      disposeGpuDevice();
-    }
-    if (disposed || gpuDead) return;
-    if (!ok) {
-      if (!coarse) {
-        // A failed WebGPU attempt may have claimed the canvas context; swap in
-        // a fresh element so getContext('2d') is allowed again.
-        canvas = recreateCanvas(canvas);
-        resize();
+  if (!coarse) {
+    document.addEventListener('pointermove', onPtrMove, { passive: true });
+    document.documentElement.addEventListener('pointerleave', onPtrLeave);
+    window.addEventListener('blur', onPtrLeave);
+  }
+
+  if (coarse) {
+    if (initCanvas2D()) {
+      if (reduced) {
+        renderStaticFrame();
+      } else {
+        maybeStartLoop();
       }
-      if (!initCanvas2D()) return;
     }
-    if (reduced) {
-      const now = performance.now();
-      step(now);
-      render(now);
-      return;
-    }
-    document.addEventListener('pointerdown', onPointer, { passive: true });
-    document.addEventListener('visibilitychange', onVisibility);
-    raf = requestAnimationFrame(frame);
-  })();
+  } else {
+    void (async () => {
+      let ok = false;
+      try {
+        ok = await initDesktopWebGPU();
+      } catch (e) {
+        logError('Constellation', 'WebGPU init threw', e);
+        disposeGpuBackend();
+      }
+      if (disposed || gpuDead) return;
+      if (!ok) {
+        if (recoverCanvasIfNeeded()) {
+          resize();
+        }
+        if (!initCanvas2D()) return;
+      }
+      if (reduced) {
+        renderStaticFrame();
+        return;
+      }
+      maybeStartLoop();
+    })();
+  }
 
   return () => {
     disposed = true;
-    running = false;
     renderReady = false;
-    cancelAnimationFrame(raf);
+    if (activePulseTrigger === triggerPulse) {
+      activePulseTrigger = null;
+    }
+    pauseLoop();
+    overlayObserver.disconnect();
+    detachContextListeners();
     window.removeEventListener('resize', resize);
-    document.removeEventListener('pointerdown', onPointer);
+    window.removeEventListener('xlam:copy-pulse', onCopyPulse);
+    document.removeEventListener('pointerdown', onPointerDown);
     document.removeEventListener('visibilitychange', onVisibility);
+    reducedMql.removeEventListener('change', onReducedChange);
+    if (!coarse) {
+      document.removeEventListener('pointermove', onPtrMove);
+      document.documentElement.removeEventListener('pointerleave', onPtrLeave);
+      window.removeEventListener('blur', onPtrLeave);
+    }
     stopRender?.();
-    gpuDevice = null;
+    disposeGpuBackend();
   };
 }

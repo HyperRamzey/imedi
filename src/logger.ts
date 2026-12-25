@@ -1,11 +1,10 @@
 /**
- * Single-switch console logger — set ENABLE_LOGGING to false before build
- * to strip all logging output in production.
+ * Dev-only console logger.
  *
- * Uses a simple if-guard that Vite's treeshaking will eliminate when
- * ENABLE_LOGGING is a compile-time const false.
+ * Every function gates on `import.meta.env.DEV` (replaced with literal `false`
+ * in production builds) and is marked pure in `vite.config.ts`, so production
+ * bundles strip debug strings and call sites completely.
  */
-export const ENABLE_LOGGING = false; // production: keep the console quiet (F15)
 
 function now(): string {
   const d = new Date();
@@ -13,16 +12,16 @@ function now(): string {
 }
 
 export function log(label: string, ...args: unknown[]): void {
-  if (!ENABLE_LOGGING) return;
-  console.log(`[xlam] [${now()}] ${label}`, ...args);
+  if (!import.meta.env.DEV) return;
+  console.log('[xlam]', now(), label, ...args);
 }
 
 export function logWarn(label: string, ...args: unknown[]): void {
-  if (!ENABLE_LOGGING) return;
-  console.warn(`[xlam] [${now()}] ${label}`, ...args);
+  if (!import.meta.env.DEV) return;
+  console.warn('[xlam]', now(), label, ...args);
 }
 
 export function logError(label: string, ...args: unknown[]): void {
-  if (!ENABLE_LOGGING) return;
-  console.error(`[xlam] [${now()}] ${label}`, ...args);
+  if (!import.meta.env.DEV) return;
+  console.error('[xlam]', now(), label, ...args);
 }
